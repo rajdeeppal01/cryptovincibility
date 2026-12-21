@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from .engine import CryptoEngine
+from .dashboard import create_dashboard_server
 from .exceptions import CryptovincibilityError, RevokedAlgorithmError
 from .keyring import KeyRing
 from .migrator import BatchMigrator, InMemoryStore, SQLiteStore, StoredRecord
@@ -195,6 +196,24 @@ def _cmd_revoke(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_dashboard(args: argparse.Namespace) -> int:
+    server = create_dashboard_server(
+        policy_path=args.policy,
+        keyring_path=args.keyring,
+        db_path=args.db,
+        host=args.host,
+        port=args.port,
+    )
+    print(f"cryptovincibility dashboard running at http://{args.host}:{args.port}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="cryptovincibility",
@@ -246,6 +265,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_rev.add_argument("--policy", default="policy.json")
     p_rev.add_argument("--alg", required=True)
 
+    p_dash = sub.add_parser("dashboard", help="Serve a local web UI dashboard")
+    p_dash.add_argument("--policy", default="policy.json")
+    p_dash.add_argument("--keyring", default="keyring.json")
+    p_dash.add_argument("--db", default="vault.db")
+    p_dash.add_argument("--host", default="127.0.0.1")
+    p_dash.add_argument("--port", type=int, default=8765)
+
     return parser
 
 
@@ -262,6 +288,7 @@ def main(argv: list[str] | None = None) -> int:
         "promote": _cmd_promote,
         "migrate": _cmd_migrate,
         "revoke": _cmd_revoke,
+        "dashboard": _cmd_dashboard,
     }
     handler = handlers.get(args.command)
     if handler is None:

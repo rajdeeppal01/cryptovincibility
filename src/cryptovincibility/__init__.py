@@ -1,5 +1,6 @@
 """cryptovincibility: Policy-driven upgradable cryptography (crypto-agility) in Python."""
 
+from .dashboard import DashboardController, create_dashboard_server
 from .engine import CryptoEngine, EngineMetrics
 from .envelope import Envelope
 from .exceptions import (
@@ -37,6 +38,7 @@ __all__ = [
     "CryptoPolicy",
     "CryptoPolicyError",
     "CryptovincibilityError",
+    "DashboardController",
     "Ed25519SignatureProvider",
     "EngineMetrics",
     "Envelope",
@@ -60,4 +62,5 @@ __all__ = [
     "UnknownAlgorithmError",
     "UpgradablePasswordHasher",
     "UpgradableSigner",
+    "create_dashboard_server",
 ]

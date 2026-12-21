@@ -30,6 +30,7 @@ cryptovincibility promote --alg chacha20-poly1305 --kid kek-v2 --kek-alg kw-x255
 cryptovincibility migrate
 cryptovincibility revoke --alg aes-128-gcm
 cryptovincibility decrypt --id rec-1
+cryptovincibility dashboard --port 8765
 ```
 
 ## Example Usage

@@ -1,0 +1,422 @@
+"""Local web dashboard for inspecting and operating cryptovincibility policies and stores."""
+
+from __future__ import annotations
+
+import json
+import threading
+from collections import Counter
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from .engine import CryptoEngine
+from .exceptions import CryptovincibilityError
+from .keyring import KeyRing
+from .migrator import BatchMigrator, SQLiteStore, StoredRecord
+from .policy import CryptoPolicy
+from .providers import AlgorithmRegistry
+
+_DASHBOARD_HTML = """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>cryptovincibility — Crypto-Agility Dashboard</title>
+  <style>
+    :root {
+      --bg: #0f1115;
+      --card: #171a21;
+      --border: #262b36;
+      --text: #f3f1ec;
+      --muted: #9aa3b2;
+      --accent: #e6a95c;
+      --green: #4ade80;
+      --amber: #fbbf24;
+      --red: #f87171;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 2rem;
+      font-family: Inter, system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    .container { max-width: 980px; margin: 0 auto; }
+    h1 {
+      font-family: Georgia, "Times New Roman", serif;
+      font-weight: 400;
+      font-size: 2.4rem;
+      margin: 0 0 0.35rem;
+    }
+    .subtitle { color: var(--muted); margin: 0 0 2rem; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 1rem;
+      margin-bottom: 1.5rem;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.25rem;
+      margin-bottom: 1.25rem;
+    }
+    .label { font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+    .value { font-size: 1.35rem; font-weight: 600; margin-top: 0.35rem; }
+    .badge {
+      display: inline-block;
+      padding: 0.2rem 0.55rem;
+      border-radius: 999px;
+      font-size: 0.75rem;
+      font-weight: 600;
+      text-transform: uppercase;
+    }
+    .badge-active { background: rgba(74, 222, 128, 0.15); color: var(--green); }
+    .badge-deprecated { background: rgba(251, 191, 36, 0.15); color: var(--amber); }
+    .badge-revoked { background: rgba(248, 113, 113, 0.15); color: var(--red); }
+    .badge-allowed { background: rgba(154, 163, 178, 0.15); color: var(--muted); }
+    table { width: 100%; border-collapse: collapse; margin-top: 0.75rem; }
+    th, td { text-align: left; padding: 0.65rem 0.5rem; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-size: 0.8rem; text-transform: uppercase; }
+    .bar-wrap { background: #0b0d11; border-radius: 6px; height: 10px; overflow: hidden; margin-top: 0.35rem; }
+    .bar-fill { background: var(--accent); height: 100%; transition: width 0.25s ease; }
+    .actions { display: flex; flex-wrap: wrap; gap: 0.6rem; align-items: center; }
+    button, select, input {
+      background: #0f1115;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.5rem 0.85rem;
+      font-size: 0.9rem;
+    }
+    button { cursor: pointer; font-weight: 500; }
+    button:hover { border-color: var(--accent); }
+    button.primary { background: var(--accent); color: #111318; border-color: var(--accent); font-weight: 600; }
+    button.danger { color: var(--red); }
+    #log {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.85rem;
+      color: var(--muted);
+      white-space: pre-wrap;
+      margin-top: 0.75rem;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>Upgradable Cryptography</h1>
+    <p class="subtitle">Live policy lifecycle, cipher inventory, and zero-downtime migration controls.</p>
+
+    <div class="grid">
+      <div class="card">
+        <div class="label">Active AEAD</div>
+        <div class="value" id="active-alg">—</div>
+      </div>
+      <div class="card">
+        <div class="label">Active Key ID</div>
+        <div class="value" id="active-kid">—</div>
+      </div>
+      <div class="card">
+        <div class="label">Encrypted Records</div>
+        <div class="value" id="total-records">0</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="label">Operations</div>
+      <div class="actions" style="margin-top: 0.75rem;">
+        <button onclick="seedRecords()">+ Seed 5 Records</button>
+        <button class="primary" onclick="migrateAll()">Batch Migrate Deprecated</button>
+        <select id="promote-alg"></select>
+        <select id="promote-kek"></select>
+        <input id="promote-kid" placeholder="New Key ID (e.g. kek-v2)" />
+        <button onclick="promoteSelected()">Promote Suite</button>
+      </div>
+      <div id="log">Ready.</div>
+    </div>
+
+    <div class="card">
+      <div class="label">Stored Cipher Inventory</div>
+      <div id="inventory-bars" style="margin-top: 0.75rem;"></div>
+    </div>
+
+    <div class="card">
+      <div class="label">Algorithm Policy Lifecycle</div>
+      <table>
+        <thead>
+          <tr><th>Algorithm</th><th>Status</th><th>Action</th></tr>
+        </thead>
+        <tbody id="policy-rows"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <script>
+    async function api(path, method = "GET", body = null) {
+      const opts = { method, headers: { "Content-Type": "application/json" } };
+      if (body !== null) opts.body = JSON.stringify(body);
+      const res = await fetch(path, opts);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Request failed");
+      return data;
+    }
+
+    function setLog(msg) {
+      document.getElementById("log").textContent = msg;
+    }
+
+    async function refresh() {
+      const state = await api("/api/state");
+      document.getElementById("active-alg").textContent = state.policy.active_alg;
+      document.getElementById("active-kid").textContent = state.policy.active_kid;
+      document.getElementById("total-records").textContent = state.total_records;
+
+      const algSelect = document.getElementById("promote-alg");
+      if (algSelect.options.length === 0) {
+        state.available_aead.forEach(a => algSelect.add(new Option(a, a)));
+      }
+      const kekSelect = document.getElementById("promote-kek");
+      if (kekSelect.options.length === 0) {
+        state.available_kek.forEach(k => kekSelect.add(new Option(k, k)));
+      }
+
+      const bars = document.getElementById("inventory-bars");
+      bars.innerHTML = "";
+      const entries = Object.entries(state.inventory_by_alg);
+      if (entries.length === 0) {
+        bars.innerHTML = '<span style="color: var(--muted)">No records in store yet. Click "+ Seed 5 Records".</span>';
+      } else {
+        for (const [alg, count] of entries) {
+          const pct = state.total_records ? Math.round((count / state.total_records) * 100) : 0;
+          bars.innerHTML += `
+            <div style="margin-bottom: 0.75rem;">
+              <div style="display:flex; justify-content:space-between; font-size:0.9rem;">
+                <span>${alg}</span><span>${count} (${pct}%)</span>
+              </div>
+              <div class="bar-wrap"><div class="bar-fill" style="width:${pct}%"></div></div>
+            </div>`;
+        }
+      }
+
+      const rows = document.getElementById("policy-rows");
+      rows.innerHTML = "";
+      for (const alg of state.available_aead) {
+        const rule = state.policy.rules[alg];
+        const status = rule ? rule.status : "allowed";
+        const canRevoke = status !== "active" && status !== "revoked";
+        rows.innerHTML += `
+          <tr>
+            <td>${alg}</td>
+            <td><span class="badge badge-${status}">${status}</span></td>
+            <td>${canRevoke ? `<button class="danger" onclick="revokeAlg('${alg}')">Revoke</button>` : "—"}</td>
+          </tr>`;
+      }
+    }
+
+    async function seedRecords() {
+      try {
+        const res = await api("/api/seed", "POST", { count: 5 });
+        setLog("Seeded " + res.added + " records under " + res.alg + " (" + res.kid + ")");
+        await refresh();
+      } catch (e) { setLog("Error: " + e.message); }
+    }
+
+    async function promoteSelected() {
+      try {
+        const alg = document.getElementById("promote-alg").value;
+        const kek_alg = document.getElementById("promote-kek").value;
+        const kid = document.getElementById("promote-kid").value.trim() || ("kek-" + Date.now());
+        const res = await api("/api/promote", "POST", { alg, kid, kek_alg });
+        setLog("Promoted active suite -> " + res.active_alg + " (" + res.active_kid + ")");
+        document.getElementById("promote-kid").value = "";
+        await refresh();
+      } catch (e) { setLog("Error: " + e.message); }
+    }
+
+    async function migrateAll() {
+      try {
+        const res = await api("/api/migrate", "POST", {});
+        setLog("Migrated " + res.upgraded + " of " + res.total_scanned + " records.");
+        await refresh();
+      } catch (e) { setLog("Error: " + e.message); }
+    }
+
+    async function revokeAlg(alg) {
+      try {
+        await api("/api/revoke", "POST", { alg });
+        setLog("Revoked " + alg + " (kill-switch active).");
+        await refresh();
+      } catch (e) { setLog("Error: " + e.message); }
+    }
+
+    refresh();
+  </script>
+</body>
+</html>
+"""
+
+
+class DashboardController:
+    """Thread-safe state and operations controller for the local dashboard."""
+
+    def __init__(self, policy_path: str, keyring_path: str, db_path: str) -> None:
+        self.policy_path = Path(policy_path)
+        self.keyring_path = Path(keyring_path)
+        self.db_path = db_path
+        self._lock = threading.Lock()
+        self.registry = AlgorithmRegistry.default()
+        self._ensure_initialized()
+
+    def _ensure_initialized(self) -> None:
+        if not self.keyring_path.exists() or not self.policy_path.exists():
+            keyring = KeyRing()
+            keyring.generate_key("kek-v1", kek_alg="kw-aes256-gcm")
+            policy = CryptoPolicy(active_alg="aes-128-gcm", active_kid="kek-v1")
+            self.keyring_path.write_text(keyring.to_json() + "\n", encoding="utf-8")
+            self.policy_path.write_text(policy.to_json() + "\n", encoding="utf-8")
+
+    def _load(self) -> tuple[CryptoPolicy, KeyRing]:
+        policy = CryptoPolicy.from_json(self.policy_path.read_text(encoding="utf-8"))
+        keyring = KeyRing.from_json(self.keyring_path.read_text(encoding="utf-8"))
+        return policy, keyring
+
+    def _save(self, policy: CryptoPolicy, keyring: KeyRing) -> None:
+        self.policy_path.write_text(policy.to_json() + "\n", encoding="utf-8")
+        self.keyring_path.write_text(keyring.to_json() + "\n", encoding="utf-8")
+
+    def get_state(self) -> dict[str, Any]:
+        with self._lock:
+            policy, _ = self._load()
+            store = SQLiteStore(self.db_path)
+            try:
+                records = store.iter_records()
+            finally:
+                store.close()
+            by_alg = Counter(r.envelope.alg for r in records)
+            by_kek = Counter(r.envelope.kek_alg for r in records)
+            return {
+                "policy": json.loads(policy.to_json()),
+                "inventory_by_alg": dict(by_alg),
+                "inventory_by_kek": dict(by_kek),
+                "total_records": len(records),
+                "available_aead": self.registry.aead_algorithms,
+                "available_kek": self.registry.key_wrap_algorithms,
+            }
+
+    def seed(self, count: int = 5) -> dict[str, Any]:
+        with self._lock:
+            policy, keyring = self._load()
+            engine = CryptoEngine(policy=policy, keyring=keyring, registry=self.registry)
+            store = SQLiteStore(self.db_path)
+            try:
+                existing = len(store.iter_records())
+                for idx in range(existing, existing + count):
+                    rec_id = f"rec-{idx}"
+                    aad = rec_id.encode("utf-8")
+                    env = engine.encrypt(f"sample-secret-{idx}".encode("utf-8"), aad=aad)
+                    store.save_record(StoredRecord(record_id=rec_id, envelope=env, aad=aad))
+            finally:
+                store.close()
+            return {"added": count, "alg": policy.active_alg, "kid": policy.active_kid}
+
+    def promote(self, alg: str, kid: str | None, kek_alg: str) -> dict[str, Any]:
+        with self._lock:
+            policy, keyring = self._load()
+            if kid and kid not in keyring.key_ids:
+                keyring.generate_key(kid, kek_alg=kek_alg)
+            policy.promote(new_active_alg=alg, new_active_kid=kid, deprecate_previous=True)
+            self._save(policy, keyring)
+            return {"active_alg": policy.active_alg, "active_kid": policy.active_kid}
+
+    def migrate(self) -> dict[str, Any]:
+        with self._lock:
+            policy, keyring = self._load()
+            engine = CryptoEngine(policy=policy, keyring=keyring, registry=self.registry)
+            store = SQLiteStore(self.db_path)
+            try:
+                report = BatchMigrator(engine=engine, store=store).migrate_all()
+            finally:
+                store.close()
+            return {
+                "total_scanned": report.total_scanned,
+                "upgraded": report.upgraded,
+                "skipped": report.skipped,
+                "before": report.by_algorithm_before,
+                "after": report.by_algorithm_after,
+            }
+
+    def revoke(self, alg: str) -> dict[str, Any]:
+        with self._lock:
+            policy, keyring = self._load()
+            policy.revoke(alg)
+            self._save(policy, keyring)
+            return {"revoked": alg}
+
+
+def create_dashboard_server(
+    policy_path: str = "policy.json",
+    keyring_path: str = "keyring.json",
+    db_path: str = "vault.db",
+    host: str = "127.0.0.1",
+    port: int = 8765,
+) -> ThreadingHTTPServer:
+    """Create a configured ThreadingHTTPServer for the local dashboard."""
+    controller = DashboardController(policy_path, keyring_path, db_path)
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _read_json(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            return json.loads(raw.decode("utf-8"))
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/":
+                body = _DASHBOARD_HTML.encode("utf-8")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/api/state":
+                self._send_json(HTTPStatus.OK, controller.get_state())
+            else:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            try:
+                data = self._read_json()
+                if self.path == "/api/seed":
+                    self._send_json(HTTPStatus.OK, controller.seed(int(data.get("count", 5))))
+                elif self.path == "/api/promote":
+                    self._send_json(
+                        HTTPStatus.OK,
+                        controller.promote(
+                            alg=str(data["alg"]),
+                            kid=data.get("kid"),
+                            kek_alg=str(data.get("kek_alg", "kw-x25519-mlkem768")),
+                        ),
+                    )
+                elif self.path == "/api/migrate":
+                    self._send_json(HTTPStatus.OK, controller.migrate())
+                elif self.path == "/api/revoke":
+                    self._send_json(HTTPStatus.OK, controller.revoke(str(data["alg"])))
+                else:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+            except (CryptovincibilityError, KeyError, ValueError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+
+    return ThreadingHTTPServer((host, port), Handler)

@@ -1,0 +1,69 @@
+import http.client
+import json
+import threading
+from pathlib import Path
+
+from cryptovincibility.dashboard import create_dashboard_server
+
+
+def _req(port: int, path: str, method: str = "GET", payload: dict | None = None) -> tuple[int, dict]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        body = json.dumps(payload).encode("utf-8") if payload is not None else None
+        headers = {"Content-Type": "application/json"} if payload is not None else {}
+        conn.request(method, path, body=body, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8")
+        return resp.status, json.loads(raw)
+    finally:
+        conn.close()
+
+
+def test_dashboard_http_lifecycle(tmp_path: Path) -> None:
+    server = create_dashboard_server(
+        policy_path=str(tmp_path / "policy.json"),
+        keyring_path=str(tmp_path / "keyring.json"),
+        db_path=str(tmp_path / "vault.db"),
+        host="127.0.0.1",
+        port=0,
+    )
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", "/")
+        resp = conn.getresponse()
+        html = resp.read().decode("utf-8")
+        conn.close()
+        assert resp.status == 200
+        assert "Upgradable Cryptography" in html
+
+        status, seeded = _req(port, "/api/seed", method="POST", payload={"count": 3})
+        assert status == 200
+        assert seeded["added"] == 3
+
+        status, promoted = _req(
+            port,
+            "/api/promote",
+            method="POST",
+            payload={"alg": "chacha20-poly1305", "kid": "kek-pq", "kek_alg": "kw-x25519-mlkem768"},
+        )
+        assert status == 200
+        assert promoted["active_alg"] == "chacha20-poly1305"
+
+        status, mig = _req(port, "/api/migrate", method="POST", payload={})
+        assert status == 200
+        assert mig["upgraded"] == 3
+
+        status, rev = _req(port, "/api/revoke", method="POST", payload={"alg": "aes-128-gcm"})
+        assert status == 200
+        assert rev["revoked"] == "aes-128-gcm"
+
+        status, state = _req(port, "/api/state")
+        assert status == 200
+        assert state["inventory_by_alg"] == {"chacha20-poly1305": 3}
+        assert state["policy"]["rules"]["aes-128-gcm"]["status"] == "revoked"
+    finally:
+        server.shutdown()
+        server.server_close()
