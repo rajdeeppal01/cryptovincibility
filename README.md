@@ -18,6 +18,18 @@ pytest
 cryptovincibility demo
 ```
 
+## CLI Operations (SQLite + Policy)
+
+```bash
+cryptovincibility init --alg aes-128-gcm --kid kek-v1
+cryptovincibility encrypt --id rec-1 --data "hello world"
+cryptovincibility inventory
+cryptovincibility promote --alg chacha20-poly1305 --kid kek-v2 --kek-alg kw-x25519-mlkem768
+cryptovincibility migrate
+cryptovincibility revoke --alg aes-128-gcm
+cryptovincibility decrypt --id rec-1
+```
+
 ## Example Usage
 
 ```python
