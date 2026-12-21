@@ -10,6 +10,7 @@
 4. **Zero-Downtime Migration (`CryptoEngine` + `BatchMigrator`)**: Supports **lazy upgrade on read** (`decrypt_and_upgrade`) and **background batch re-wrapping** (`migrate_all`) across `InMemoryStore` and `SQLiteStore`.
 5. **Upgradable Password Hashing (`UpgradablePasswordHasher`)**: Combines lazy re-hashing on login (`pbkdf2_sha256` -> `scrypt`) with outer AEAD envelope peppering so dormant accounts still benefit from cipher/key rotations.
 6. **External KMS Backends (`KMSBackend`, `CompositeKeyBackend`)**: Delegate DEK wrapping to AWS KMS (`AWSKMSAdapter`) or custom remote KMS/Vault clients without exposing KEKs in app memory, and migrate zero-downtime from local keyrings to KMS.
+7. **Upgradable Signatures (`UpgradableSigner`)**: Supports `ed25519` and post-quantum `ml-dsa-65` with timestamped countersignatures so historical signatures remain verifiable after legacy algorithms are revoked.
 
 ## Quickstart
 

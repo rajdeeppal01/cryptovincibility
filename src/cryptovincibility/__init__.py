@@ -16,6 +16,14 @@ from .migrator import BatchMigrator, InMemoryStore, MigrationReport, SQLiteStore
 from .passwords import UpgradablePasswordHasher
 from .policy import AlgorithmRule, AlgorithmStatus, CryptoPolicy
 from .providers import AEADProvider, AlgorithmRegistry, KeyWrapProvider
+from .signatures import (
+    Ed25519SignatureProvider,
+    MLDSA65SignatureProvider,
+    SignatureEnvelope,
+    SignatureKeyStore,
+    SignatureProvider,
+    UpgradableSigner,
+)
 
 __all__ = [
     "AEADProvider",
@@ -29,6 +37,7 @@ __all__ = [
     "CryptoPolicy",
     "CryptoPolicyError",
     "CryptovincibilityError",
+    "Ed25519SignatureProvider",
     "EngineMetrics",
     "Envelope",
     "EnvelopeError",
@@ -41,9 +50,14 @@ __all__ = [
     "KMSBackend",
     "LocalKeyRingBackend",
     "MigrationReport",
+    "MLDSA65SignatureProvider",
     "RevokedAlgorithmError",
+    "SignatureEnvelope",
+    "SignatureKeyStore",
+    "SignatureProvider",
     "SQLiteStore",
     "StoredRecord",
     "UnknownAlgorithmError",
     "UpgradablePasswordHasher",
+    "UpgradableSigner",
 ]
