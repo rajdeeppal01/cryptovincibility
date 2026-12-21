@@ -11,6 +11,7 @@ from .exceptions import (
     UnknownAlgorithmError,
 )
 from .keyring import KeyRecord, KeyRing
+from .kms import AWSKMSAdapter, CompositeKeyBackend, KeyBackend, KMSBackend, LocalKeyRingBackend
 from .migrator import BatchMigrator, InMemoryStore, MigrationReport, SQLiteStore, StoredRecord
 from .passwords import UpgradablePasswordHasher
 from .policy import AlgorithmRule, AlgorithmStatus, CryptoPolicy
@@ -21,7 +22,9 @@ __all__ = [
     "AlgorithmRegistry",
     "AlgorithmRule",
     "AlgorithmStatus",
+    "AWSKMSAdapter",
     "BatchMigrator",
+    "CompositeKeyBackend",
     "CryptoEngine",
     "CryptoPolicy",
     "CryptoPolicyError",
@@ -30,10 +33,13 @@ __all__ = [
     "Envelope",
     "EnvelopeError",
     "InMemoryStore",
+    "KeyBackend",
     "KeyNotFoundError",
     "KeyRecord",
     "KeyRing",
     "KeyWrapProvider",
+    "KMSBackend",
+    "LocalKeyRingBackend",
     "MigrationReport",
     "RevokedAlgorithmError",
     "SQLiteStore",

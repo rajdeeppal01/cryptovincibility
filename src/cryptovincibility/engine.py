@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from .envelope import ENVELOPE_VERSION, Envelope, hash_aad
 from .exceptions import RevokedAlgorithmError
 from .keyring import KeyRing
+from .kms import KeyBackend, LocalKeyRingBackend
 from .policy import AlgorithmStatus, CryptoPolicy
 from .providers import AlgorithmRegistry
 
@@ -29,12 +30,19 @@ class CryptoEngine:
     def __init__(
         self,
         policy: CryptoPolicy,
-        keyring: KeyRing,
+        keyring: KeyRing | None = None,
         registry: AlgorithmRegistry | None = None,
+        backend: KeyBackend | None = None,
     ) -> None:
         self.policy = policy
-        self.keyring = keyring
         self.registry = registry or AlgorithmRegistry.default()
+        if backend is not None:
+            self.backend = backend
+        elif keyring is not None:
+            self.backend = LocalKeyRingBackend(keyring=keyring, registry=self.registry)
+        else:
+            raise ValueError("CryptoEngine requires either `keyring` or `backend`")
+        self.keyring = keyring
         self.metrics = EngineMetrics()
 
     def encrypt(self, plaintext: bytes, aad: bytes = b"") -> Envelope:
@@ -43,19 +51,16 @@ class CryptoEngine:
         kid = self.policy.active_kid
 
         aead = self.registry.get_aead(alg_id)
-        kek_record = self.keyring.get(kid)
-        kw = self.registry.get_key_wrap(kek_record.kek_alg)
-
         dek = os.urandom(aead.key_size)
         nonce, ciphertext = aead.encrypt(dek, plaintext, aad=aad)
-        wrapped_dek = kw.wrap_dek(kek_record.key_bytes, dek, aad=aad)
+        kek_alg, wrapped_dek = self.backend.wrap_dek(kid, dek, aad=aad)
 
         self.metrics.encrypt_counts[alg_id] += 1
         return Envelope(
             v=ENVELOPE_VERSION,
             alg=alg_id,
             kid=kid,
-            kek_alg=kek_record.kek_alg,
+            kek_alg=kek_alg,
             wrapped_dek=wrapped_dek,
             nonce=nonce,
             ciphertext=ciphertext,
@@ -72,10 +77,9 @@ class CryptoEngine:
             )
 
         aead = self.registry.get_aead(envelope.alg)
-        kek_record = self.keyring.get(envelope.kid)
-        kw = self.registry.get_key_wrap(envelope.kek_alg)
-
-        dek = kw.unwrap_dek(kek_record.key_bytes, envelope.wrapped_dek, aad=aad)
+        dek = self.backend.unwrap_dek(
+            envelope.kid, envelope.kek_alg, envelope.wrapped_dek, aad=aad
+        )
         plaintext = aead.decrypt(dek, envelope.nonce, envelope.ciphertext, aad=aad)
 
         self.metrics.decrypt_counts[envelope.alg] += 1
