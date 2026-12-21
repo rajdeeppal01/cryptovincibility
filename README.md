@@ -1,0 +1,41 @@
+# cryptovincibility
+
+**Upgradable Cryptography (Crypto-Agility) in Python** — *encryption built so a weakened algorithm can be swapped out like a routine upgrade, not locked in for decades.*
+
+## Core Design
+
+1. **Self-Describing Envelopes (`Envelope`)**: Every ciphertext is wrapped in a variable-length, versioned envelope (`v`, `alg`, `kid`, `kek_alg`, `wrapped_dek`, `nonce`, `ct`, `aad_hash`) so legacy and modern algorithms coexist without schema changes.
+2. **Pluggable Providers (`AlgorithmRegistry`)**: Uniform interfaces for AEAD (`aes-128-gcm`, `aes-256-gcm`, `chacha20-poly1305`) and DEK wrapping (`kw-aes256-gcm`, `kw-x25519-hkdf`).
+3. **Policy-Driven Lifecycle (`CryptoPolicy`)**: Controls `active`, `allowed`, `deprecated`, and `revoked` states with `sunset_at` deadlines—swapping algorithms is a policy flip, not a code rewrite.
+4. **Zero-Downtime Migration (`CryptoEngine` + `BatchMigrator`)**: Supports **lazy upgrade on read** (`decrypt_and_upgrade`) and **background batch re-wrapping** (`migrate_all`) across `InMemoryStore` and `SQLiteStore`.
+5. **Upgradable Password Hashing (`UpgradablePasswordHasher`)**: Combines lazy re-hashing on login (`pbkdf2_sha256` -> `scrypt`) with outer AEAD envelope peppering so dormant accounts still benefit from cipher/key rotations.
+
+## Quickstart
+
+```bash
+pip install -e ".[dev]"
+pytest
+cryptovincibility demo
+```
+
+## Example Usage
+
+```python
+from cryptovincibility import CryptoEngine, CryptoPolicy, KeyRing
+
+keyring = KeyRing()
+keyring.generate_key("kek-v1", kek_alg="kw-aes256-gcm")
+keyring.generate_key("kek-v2", kek_alg="kw-x25519-hkdf")
+
+policy = CryptoPolicy(active_alg="aes-256-gcm", active_kid="kek-v1")
+engine = CryptoEngine(policy=policy, keyring=keyring)
+
+# Encrypt under current policy
+env = engine.encrypt(b"hello crypto-agility", aad=b"user:42")
+
+# Upgrade policy to ChaCha20-Poly1305 + X25519 key wrapping
+policy.promote("chacha20-poly1305", new_active_kid="kek-v2", deprecate_previous=True)
+
+# Decrypt old data and transparently receive an upgraded envelope
+plaintext, upgraded = engine.decrypt_and_upgrade(env, aad=b"user:42")
+```
