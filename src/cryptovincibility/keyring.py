@@ -7,7 +7,7 @@ import json
 import os
 from dataclasses import dataclass
 
-from cryptography.hazmat.primitives.asymmetric import x25519
+from cryptography.hazmat.primitives.asymmetric import mlkem, x25519
 
 from .exceptions import KeyNotFoundError
 
@@ -53,6 +53,10 @@ class KeyRing:
         elif kek_alg == "kw-x25519-hkdf":
             priv = x25519.X25519PrivateKey.generate()
             key_bytes = priv.private_bytes_raw()
+        elif kek_alg == "kw-x25519-mlkem768":
+            x_priv = x25519.X25519PrivateKey.generate()
+            m_priv = mlkem.MLKEM768PrivateKey.generate()
+            key_bytes = x_priv.private_bytes_raw() + m_priv.private_bytes_raw()
         else:
             key_bytes = os.urandom(32)
         return self.add_key(kid=kid, kek_alg=kek_alg, key_bytes=key_bytes)

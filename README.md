@@ -5,7 +5,7 @@
 ## Core Design
 
 1. **Self-Describing Envelopes (`Envelope`)**: Every ciphertext is wrapped in a variable-length, versioned envelope (`v`, `alg`, `kid`, `kek_alg`, `wrapped_dek`, `nonce`, `ct`, `aad_hash`) so legacy and modern algorithms coexist without schema changes.
-2. **Pluggable Providers (`AlgorithmRegistry`)**: Uniform interfaces for AEAD (`aes-128-gcm`, `aes-256-gcm`, `chacha20-poly1305`) and DEK wrapping (`kw-aes256-gcm`, `kw-x25519-hkdf`).
+2. **Pluggable Providers (`AlgorithmRegistry`)**: Uniform interfaces for AEAD (`aes-128-gcm`, `aes-256-gcm`, `chacha20-poly1305`) and DEK wrapping (`kw-aes256-gcm`, `kw-x25519-hkdf`, and post-quantum hybrid `kw-x25519-mlkem768`).
 3. **Policy-Driven Lifecycle (`CryptoPolicy`)**: Controls `active`, `allowed`, `deprecated`, and `revoked` states with `sunset_at` deadlines—swapping algorithms is a policy flip, not a code rewrite.
 4. **Zero-Downtime Migration (`CryptoEngine` + `BatchMigrator`)**: Supports **lazy upgrade on read** (`decrypt_and_upgrade`) and **background batch re-wrapping** (`migrate_all`) across `InMemoryStore` and `SQLiteStore`.
 5. **Upgradable Password Hashing (`UpgradablePasswordHasher`)**: Combines lazy re-hashing on login (`pbkdf2_sha256` -> `scrypt`) with outer AEAD envelope peppering so dormant accounts still benefit from cipher/key rotations.

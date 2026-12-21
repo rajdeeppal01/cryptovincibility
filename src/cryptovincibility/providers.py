@@ -6,7 +6,7 @@ import os
 from abc import ABC, abstractmethod
 
 from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import x25519
+from cryptography.hazmat.primitives.asymmetric import mlkem, x25519
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM, ChaCha20Poly1305
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
@@ -138,6 +138,78 @@ class X25519KeyWrapProvider(KeyWrapProvider):
         return AESGCM(wrapping_key).decrypt(nonce, ct, aad or None)
 
 
+class HybridX25519MLKEM768KeyWrapProvider(KeyWrapProvider):
+    """Post-quantum hybrid DEK wrapper combining X25519 + ML-KEM-768 via HKDF-SHA256.
+
+    The KEK material stored in KeyRing is 96 bytes:
+      - kek[:32]: X25519 private key raw bytes
+      - kek[32:96]: ML-KEM-768 private seed bytes
+    """
+
+    kek_alg_id = "kw-x25519-mlkem768"
+    _MLKEM_CT_SIZE = 1088
+
+    def _split_kek(self, kek: bytes) -> tuple[x25519.X25519PrivateKey, mlkem.MLKEM768PrivateKey]:
+        if len(kek) != 96:
+            raise ValueError(f"Expected 96-byte hybrid KEK (X25519 + ML-KEM-768), got {len(kek)}")
+        x_priv = x25519.X25519PrivateKey.from_private_bytes(kek[:32])
+        m_priv = mlkem.MLKEM768PrivateKey.from_seed_bytes(kek[32:96])
+        return x_priv, m_priv
+
+    def _derive_wrapping_key(
+        self,
+        x25519_ss: bytes,
+        mlkem_ss: bytes,
+        ephemeral_pub_bytes: bytes,
+        mlkem_ct: bytes,
+    ) -> bytes:
+        return HKDF(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=ephemeral_pub_bytes + mlkem_ct[:32],
+            info=b"cryptovincibility-kw-x25519-mlkem768",
+        ).derive(x25519_ss + mlkem_ss)
+
+    def wrap_dek(self, kek: bytes, dek: bytes, aad: bytes = b"") -> bytes:
+        x_priv, m_priv = self._split_kek(kek)
+
+        ephemeral_priv = x25519.X25519PrivateKey.generate()
+        ephemeral_pub_bytes = ephemeral_priv.public_key().public_bytes_raw()
+        x25519_ss = ephemeral_priv.exchange(x_priv.public_key())
+
+        mlkem_ss, mlkem_ct = m_priv.public_key().encapsulate()
+
+        wrapping_key = self._derive_wrapping_key(
+            x25519_ss=x25519_ss,
+            mlkem_ss=mlkem_ss,
+            ephemeral_pub_bytes=ephemeral_pub_bytes,
+            mlkem_ct=mlkem_ct,
+        )
+        nonce = os.urandom(12)
+        ct = AESGCM(wrapping_key).encrypt(nonce, dek, aad or None)
+        return ephemeral_pub_bytes + mlkem_ct + nonce + ct
+
+    def unwrap_dek(self, kek: bytes, wrapped_dek: bytes, aad: bytes = b"") -> bytes:
+        x_priv, m_priv = self._split_kek(kek)
+        ct_end = 32 + self._MLKEM_CT_SIZE
+        ephemeral_pub_bytes = wrapped_dek[:32]
+        mlkem_ct = wrapped_dek[32:ct_end]
+        nonce = wrapped_dek[ct_end : ct_end + 12]
+        ct = wrapped_dek[ct_end + 12 :]
+
+        ephemeral_pub = x25519.X25519PublicKey.from_public_bytes(ephemeral_pub_bytes)
+        x25519_ss = x_priv.exchange(ephemeral_pub)
+        mlkem_ss = m_priv.decapsulate(mlkem_ct)
+
+        wrapping_key = self._derive_wrapping_key(
+            x25519_ss=x25519_ss,
+            mlkem_ss=mlkem_ss,
+            ephemeral_pub_bytes=ephemeral_pub_bytes,
+            mlkem_ct=mlkem_ct,
+        )
+        return AESGCM(wrapping_key).decrypt(nonce, ct, aad or None)
+
+
 class AlgorithmRegistry:
     """Central registry mapping algorithm IDs to concrete implementations."""
 
@@ -177,4 +249,5 @@ class AlgorithmRegistry:
         registry.register_aead(ChaCha20Poly1305Provider())
         registry.register_key_wrap(AESGCMKeyWrapProvider())
         registry.register_key_wrap(X25519KeyWrapProvider())
+        registry.register_key_wrap(HybridX25519MLKEM768KeyWrapProvider())
         return registry
