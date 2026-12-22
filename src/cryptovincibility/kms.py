@@ -100,6 +100,57 @@ class AWSKMSAdapter:
         return bytes(resp["Plaintext"])
 
 
+class VaultTransitAdapter:
+    """Duck-typed adapter for an `hvac.Client` using HashiCorp Vault Transit."""
+
+    def __init__(self, hvac_client: Any, mount_point: str = "transit") -> None:
+        self._client = hvac_client
+        self._mount = mount_point
+
+    def encrypt_dek(self, key_id: str, plaintext_dek: bytes, aad: bytes) -> bytes:
+        kwargs: dict[str, Any] = {
+            "name": key_id,
+            "plaintext": base64.b64encode(plaintext_dek).decode("ascii"),
+            "mount_point": self._mount,
+        }
+        if aad:
+            kwargs["context"] = base64.b64encode(aad).decode("ascii")
+        resp = self._client.secrets.transit.encrypt_data(**kwargs)
+        return str(resp["data"]["ciphertext"]).encode("utf-8")
+
+    def decrypt_dek(self, key_id: str, ciphertext_dek: bytes, aad: bytes) -> bytes:
+        kwargs: dict[str, Any] = {
+            "name": key_id,
+            "ciphertext": ciphertext_dek.decode("utf-8"),
+            "mount_point": self._mount,
+        }
+        if aad:
+            kwargs["context"] = base64.b64encode(aad).decode("ascii")
+        resp = self._client.secrets.transit.decrypt_data(**kwargs)
+        return base64.b64decode(resp["data"]["plaintext"])
+
+
+class GCPKMSAdapter:
+    """Duck-typed adapter for `google.cloud.kms.KeyManagementServiceClient`."""
+
+    def __init__(self, gcp_kms_client: Any) -> None:
+        self._kms = gcp_kms_client
+
+    def encrypt_dek(self, key_id: str, plaintext_dek: bytes, aad: bytes) -> bytes:
+        req: dict[str, Any] = {"name": key_id, "plaintext": plaintext_dek}
+        if aad:
+            req["additional_authenticated_data"] = aad
+        resp = self._kms.encrypt(request=req)
+        return bytes(resp.ciphertext)
+
+    def decrypt_dek(self, key_id: str, ciphertext_dek: bytes, aad: bytes) -> bytes:
+        req: dict[str, Any] = {"name": key_id, "ciphertext": ciphertext_dek}
+        if aad:
+            req["additional_authenticated_data"] = aad
+        resp = self._kms.decrypt(request=req)
+        return bytes(resp.plaintext)
+
+
 class CompositeKeyBackend(KeyBackend):
     """Routes writes to a primary backend while reading from any registered backend.
 

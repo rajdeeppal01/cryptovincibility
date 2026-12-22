@@ -5,10 +5,11 @@ from __future__ import annotations
 import os
 import time
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from .envelope import ENVELOPE_VERSION, Envelope, hash_aad
-from .exceptions import RevokedAlgorithmError
+from .exceptions import EnvelopeError, RevokedAlgorithmError
 from .keyring import KeyRing
 from .kms import KeyBackend, LocalKeyRingBackend
 from .policy import AlgorithmStatus, CryptoPolicy
@@ -156,3 +157,31 @@ class CryptoEngine:
         upgraded = self.encrypt(plaintext, aad=aad)
         self.metrics.upgrade_counts[envelope.alg] += 1
         return upgraded
+
+    def decrypt_and_upgrade_raw(
+        self,
+        raw_payload: bytes | str,
+        aad: bytes = b"",
+        legacy_decryptor: Callable[[bytes, bytes], bytes] | None = None,
+    ) -> tuple[bytes, Envelope | None]:
+        """Brownfield helper: decrypt either an Envelope or a legacy raw ciphertext.
+
+        If `raw_payload` is not a cryptovincibility Envelope and `legacy_decryptor`
+        is provided, decrypts it using `legacy_decryptor(raw_bytes, aad)` and
+        returns `(plaintext, newly_wrapped_envelope)`.
+        """
+        raw_bytes = raw_payload.encode("utf-8") if isinstance(raw_payload, str) else raw_payload
+        try:
+            env = (
+                Envelope.from_compact_bytes(raw_bytes)
+                if raw_bytes.startswith(b"CV01")
+                else Envelope.from_bytes(raw_bytes)
+            )
+            return self.decrypt_and_upgrade(env, aad=aad)
+        except EnvelopeError:
+            if legacy_decryptor is None:
+                raise
+            plaintext = legacy_decryptor(raw_bytes, aad)
+            upgraded = self.encrypt(plaintext, aad=aad)
+            self.metrics.upgrade_counts["legacy-raw"] += 1
+            return plaintext, upgraded

@@ -13,6 +13,7 @@ from .exceptions import CryptovincibilityError, RevokedAlgorithmError
 from .keyring import KeyRing
 from .migrator import BatchMigrator, InMemoryStore, SQLiteStore, StoredRecord
 from .policy import CryptoPolicy
+from .scanner import scan_directory
 
 
 def run_demo() -> int:
@@ -215,6 +216,32 @@ def _cmd_dashboard(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_scan(args: argparse.Namespace) -> int:
+    report = scan_directory(args.path)
+    print(
+        json.dumps(
+            {
+                "files_scanned": report.files_scanned,
+                "total_findings": len(report.findings),
+                "by_severity": report.by_severity,
+                "by_rule": report.by_rule,
+                "findings": [
+                    {
+                        "file": f.file,
+                        "line": f.line,
+                        "rule_id": f.rule_id,
+                        "severity": f.severity,
+                        "snippet": f.snippet,
+                    }
+                    for f in report.findings[:100]
+                ],
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="cryptovincibility",
@@ -273,6 +300,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_dash.add_argument("--host", default="127.0.0.1")
     p_dash.add_argument("--port", type=int, default=8765)
 
+    p_scan = sub.add_parser("scan", help="Scan a repository for weak/legacy cryptography")
+    p_scan.add_argument("path", nargs="?", default=".")
+
     return parser
 
 
@@ -290,6 +320,7 @@ def main(argv: list[str] | None = None) -> int:
         "migrate": _cmd_migrate,
         "revoke": _cmd_revoke,
         "dashboard": _cmd_dashboard,
+        "scan": _cmd_scan,
     }
     handler = handlers.get(args.command)
     if handler is None:

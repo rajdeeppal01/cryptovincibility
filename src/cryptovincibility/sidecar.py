@@ -8,7 +8,7 @@ import hmac
 from typing import Any
 
 from cryptography.exceptions import InvalidTag
-from fastapi import Depends, FastAPI, Header, HTTPException, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Response, status
 from pydantic import BaseModel, Field
 
 from .blind_index import BlindIndex
@@ -70,6 +70,26 @@ def create_sidecar_app(
             "active_alg": engine.policy.active_alg,
             "active_kid": engine.policy.active_kid,
         }
+
+    @app.get("/metrics")
+    def prometheus_metrics() -> Response:
+        lines: list[str] = []
+        m = engine.metrics
+        for metric_name, counter in (
+            ("cryptovincibility_encrypt_total", m.encrypt_counts),
+            ("cryptovincibility_decrypt_total", m.decrypt_counts),
+            ("cryptovincibility_upgrade_total", m.upgrade_counts),
+            ("cryptovincibility_quarantine_hits_total", m.quarantine_hits),
+            ("cryptovincibility_revoked_blocks_total", m.revoked_blocks),
+        ):
+            lines.append(f"# TYPE {metric_name} counter")
+            for alg, val in sorted(counter.items()):
+                lines.append(f'{metric_name}{{alg="{alg}"}} {val}')
+        lines.append("# TYPE cryptovincibility_dek_cache_hits_total counter")
+        lines.append(f"cryptovincibility_dek_cache_hits_total {m.dek_cache_hits}")
+        lines.append("# TYPE cryptovincibility_dek_cache_misses_total counter")
+        lines.append(f"cryptovincibility_dek_cache_misses_total {m.dek_cache_misses}")
+        return Response(content="\n".join(lines) + "\n", media_type="text/plain; version=0.0.4")
 
     @app.post("/v1/encrypt")
     def encrypt(req: EncryptRequest, _auth: None = Depends(require_auth)) -> dict[str, Any]:

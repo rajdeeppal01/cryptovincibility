@@ -1,0 +1,28 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: app-with-crypto-sidecar
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: app-with-crypto-sidecar
+  template:
+    metadata:
+      labels:
+        app: app-with-crypto-sidecar
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/path: "/metrics"
+        prometheus.io/port: "8081"
+    spec:
+      containers:
+        - name: crypto-sidecar
+          image: cryptovincibility:latest
+          command: ["uvicorn", "your_service.sidecar_bootstrap:app", "--host", "127.0.0.1", "--port", "8081"]
+          ports:
+            - containerPort: 8081
+          livenessProbe:
+            httpGet:
+              path: /v1/health
+              port: 8081

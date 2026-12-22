@@ -13,18 +13,28 @@ from .exceptions import (
     UnknownAlgorithmError,
 )
 from .keyring import KeyRecord, KeyRing
-from .kms import AWSKMSAdapter, CompositeKeyBackend, KeyBackend, KMSBackend, LocalKeyRingBackend
+from .kms import (
+    AWSKMSAdapter,
+    CompositeKeyBackend,
+    GCPKMSAdapter,
+    KeyBackend,
+    KMSBackend,
+    LocalKeyRingBackend,
+    VaultTransitAdapter,
+)
 from .migrator import (
     AuditLogger,
     BatchMigrator,
     InMemoryStore,
     MigrationReport,
+    SQLColumnStore,
     SQLiteStore,
     StoredRecord,
 )
 from .passwords import UpgradablePasswordHasher
 from .policy import AlgorithmRule, AlgorithmStatus, CryptoPolicy
 from .providers import AEADProvider, AlgorithmRegistry, KeyWrapProvider
+from .scanner import ScanFinding, ScanReport, scan_directory
 from .sidecar import create_sidecar_app
 from .signatures import (
     Ed25519SignatureProvider,
@@ -56,6 +66,7 @@ __all__ = [
     "EngineMetrics",
     "Envelope",
     "EnvelopeError",
+    "GCPKMSAdapter",
     "InMemoryStore",
     "KeyBackend",
     "KeyNotFoundError",
@@ -67,16 +78,21 @@ __all__ = [
     "MigrationReport",
     "MLDSA65SignatureProvider",
     "RevokedAlgorithmError",
+    "ScanFinding",
+    "ScanReport",
     "SignatureEnvelope",
     "SignatureKeyStore",
     "SignatureProvider",
     "SignedTimestampAuthority",
+    "SQLColumnStore",
     "SQLiteStore",
     "StoredRecord",
     "TimestampToken",
     "UnknownAlgorithmError",
     "UpgradablePasswordHasher",
     "UpgradableSigner",
+    "VaultTransitAdapter",
     "create_dashboard_server",
     "create_sidecar_app",
+    "scan_directory",
 ]

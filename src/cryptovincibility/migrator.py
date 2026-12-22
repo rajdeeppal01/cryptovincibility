@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 from abc import ABC, abstractmethod
 from collections import Counter
@@ -135,6 +136,83 @@ class SQLiteStore(StorageAdapter):
 
     def close(self) -> None:
         self.conn.close()
+
+
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _safe_ident(name: str) -> str:
+    if not _IDENT_RE.match(name):
+        raise ValueError(f"Unsafe SQL identifier: {name!r}")
+    return name
+
+
+class SQLColumnStore(StorageAdapter):
+    """Column-mapped adapter for migrating encrypted columns in existing SQL tables."""
+
+    def __init__(
+        self,
+        conn: Any,
+        table: str,
+        pk_col: str,
+        enc_col: str,
+        aad_col: str | None = None,
+        param_placeholder: str = "?",
+    ) -> None:
+        self.conn = conn
+        self.table = _safe_ident(table)
+        self.pk_col = _safe_ident(pk_col)
+        self.enc_col = _safe_ident(enc_col)
+        self.aad_col = _safe_ident(aad_col) if aad_col else None
+        self._ph = param_placeholder
+
+    def _row_to_record(self, row: tuple[Any, ...]) -> StoredRecord:
+        pk = str(row[0])
+        raw_env = row[1]
+        env = (
+            Envelope.from_compact_bytes(raw_env)
+            if isinstance(raw_env, (bytes, bytearray)) and bytes(raw_env).startswith(b"CV01")
+            else Envelope.from_json(raw_env.decode("utf-8") if isinstance(raw_env, (bytes, bytearray)) else str(raw_env))
+        )
+        aad = b""
+        if self.aad_col and len(row) > 2 and row[2] is not None:
+            aad = bytes(row[2]) if isinstance(row[2], (bytes, bytearray)) else str(row[2]).encode("utf-8")
+        return StoredRecord(record_id=pk, envelope=env, aad=aad)
+
+    def _select_cols(self) -> str:
+        cols = f"{self.pk_col}, {self.enc_col}"
+        return f"{cols}, {self.aad_col}" if self.aad_col else cols
+
+    def iter_records(self) -> list[StoredRecord]:
+        sql = f"SELECT {self._select_cols()} FROM {self.table} ORDER BY {self.pk_col}"
+        rows = self.conn.execute(sql).fetchall()
+        return [self._row_to_record(r) for r in rows]
+
+    def iter_batches(
+        self, batch_size: int = 500, after_id: str | None = None
+    ) -> Iterator[list[StoredRecord]]:
+        cursor_id = after_id
+        cols = self._select_cols()
+        while True:
+            if cursor_id is None:
+                sql = f"SELECT {cols} FROM {self.table} ORDER BY {self.pk_col} LIMIT {self._ph}"
+                rows = self.conn.execute(sql, (batch_size,)).fetchall()
+            else:
+                sql = (
+                    f"SELECT {cols} FROM {self.table} "
+                    f"WHERE {self.pk_col} > {self._ph} ORDER BY {self.pk_col} LIMIT {self._ph}"
+                )
+                rows = self.conn.execute(sql, (cursor_id, batch_size)).fetchall()
+            if not rows:
+                break
+            batch = [self._row_to_record(r) for r in rows]
+            yield batch
+            cursor_id = batch[-1].record_id
+
+    def save_record(self, record: StoredRecord) -> None:
+        sql = f"UPDATE {self.table} SET {self.enc_col} = {self._ph} WHERE {self.pk_col} = {self._ph}"
+        self.conn.execute(sql, (record.envelope.to_json(), record.record_id))
+        self.conn.commit()
 
 
 @dataclass(frozen=True, slots=True)
