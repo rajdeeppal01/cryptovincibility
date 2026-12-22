@@ -98,6 +98,38 @@ _DASHBOARD_HTML = """<!doctype html>
     button:hover { border-color: var(--accent); }
     button.primary { background: var(--accent); color: #111318; border-color: var(--accent); font-weight: 600; }
     button.danger { color: var(--red); }
+    .guide {
+      background: linear-gradient(135deg, rgba(230, 169, 92, 0.10), rgba(74, 222, 128, 0.06));
+      border: 1px solid rgba(230, 169, 92, 0.35);
+      border-radius: 12px;
+      padding: 1.25rem;
+      margin-bottom: 1.25rem;
+    }
+    .steps {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 0.75rem;
+      margin-top: 0.85rem;
+    }
+    .step {
+      background: rgba(15, 17, 21, 0.75);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.75rem;
+      font-size: 0.86rem;
+      line-height: 1.4;
+    }
+    .step.done { border-color: var(--green); }
+    .step b { color: var(--accent); display: block; margin-bottom: 0.25rem; }
+    .step.done b { color: var(--green); }
+    details.help {
+      margin-top: 0.75rem;
+      color: var(--muted);
+      font-size: 0.88rem;
+      line-height: 1.5;
+    }
+    details.help summary { cursor: pointer; color: var(--accent); font-weight: 500; }
+    .hint { font-size: 0.78rem; color: var(--muted); margin-top: 0.25rem; }
     #log {
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       font-size: 0.85rem;
@@ -110,20 +142,42 @@ _DASHBOARD_HTML = """<!doctype html>
 <body>
   <div class="container">
     <h1>Upgradable Cryptography</h1>
-    <p class="subtitle">Live policy lifecycle, cipher inventory, and zero-downtime migration controls.</p>
+    <p class="subtitle">Swap weakened encryption algorithms like a routine software upgrade—zero downtime, zero data loss.</p>
+
+    <div class="guide">
+      <div class="label" style="color: var(--accent);">New here? Try the 4-Step Guided Tour</div>
+      <div class="steps">
+        <div class="step" id="step-1"><b>1. Seed sample data</b>Click <em>+ Seed 5 Records</em> to encrypt 5 test items using the older <code>aes-128-gcm</code> cipher.</div>
+        <div class="step" id="step-2"><b>2. Pick a stronger cipher</b>Select a newer suite (e.g. <code>chacha20-poly1305</code> + <code>kw-x25519-mlkem768</code>) and click <em>Promote Suite</em>.</div>
+        <div class="step" id="step-3"><b>3. Upgrade old records</b>Click <em>Batch Migrate Deprecated</em> and watch the table below rewrite every envelope live.</div>
+        <div class="step" id="step-4"><b>4. Kill old cipher &amp; prove it</b>Click <em>Revoke</em> on <code>aes-128-gcm</code>, then click <em>✓ Verify &amp; Decrypt All</em> to prove 100% of data survived.</div>
+      </div>
+      <details class="help">
+        <summary>? What do these terms mean? (Plain-English Glossary)</summary>
+        <ul style="margin: 0.5rem 0 0 1.2rem; padding: 0;">
+          <li><strong>AEAD (e.g. aes-128-gcm, chacha20-poly1305):</strong> The cipher that locks and tamper-proofs your actual data.</li>
+          <li><strong>Key ID &amp; KEK Wrap (e.g. kw-x25519-mlkem768):</strong> The master key that protects each record's data key. <code>mlkem768</code> adds post-quantum protection.</li>
+          <li><strong>Deprecated vs. Revoked:</strong> <em>Deprecated</em> means "still readable, but schedule for upgrade." <em>Revoked</em> is the kill-switch: blocked completely.</li>
+          <li><strong>Wrapped DEK Size:</strong> Notice it jumps from ~40 B to 1,180 B when upgraded to post-quantum hybrid wrapping—proof the bytes on disk changed.</li>
+        </ul>
+      </details>
+    </div>
 
     <div class="grid">
       <div class="card">
-        <div class="label">Active AEAD</div>
+        <div class="label">Active Cipher (AEAD)</div>
         <div class="value" id="active-alg">—</div>
+        <div class="hint">Used for all new encryptions</div>
       </div>
       <div class="card">
-        <div class="label">Active Key ID</div>
+        <div class="label">Active Master Key ID</div>
         <div class="value" id="active-kid">—</div>
+        <div class="hint">Wraps each record's data key</div>
       </div>
       <div class="card">
         <div class="label">Encrypted Records</div>
         <div class="value" id="total-records">0</div>
+        <div class="hint">Stored in vault.db</div>
       </div>
     </div>
 
@@ -133,12 +187,12 @@ _DASHBOARD_HTML = """<!doctype html>
         <button onclick="seedRecords()">+ Seed 5 Records</button>
         <button class="primary" onclick="migrateAll()">Batch Migrate Deprecated</button>
         <button onclick="verifyAll()" style="border-color: var(--green); color: var(--green);">✓ Verify &amp; Decrypt All</button>
-        <select id="promote-alg"></select>
-        <select id="promote-kek"></select>
-        <input id="promote-kid" placeholder="New Key ID (e.g. kek-v2)" />
+        <select id="promote-alg" title="New encryption algorithm for future writes"></select>
+        <select id="promote-kek" title="Key-wrapping algorithm (choose mlkem768 for post-quantum)"></select>
+        <input id="promote-kid" placeholder="New Key ID (optional)" />
         <button onclick="promoteSelected()">Promote Suite</button>
       </div>
-      <div id="log">Ready.</div>
+      <div id="log">Ready — start with Step 1: click "+ Seed 5 Records".</div>
     </div>
 
     <div class="card" id="proof-card" style="display:none; border-color: var(--green);">
@@ -196,11 +250,23 @@ _DASHBOARD_HTML = """<!doctype html>
       const algSelect = document.getElementById("promote-alg");
       if (algSelect.options.length === 0) {
         state.available_aead.forEach(a => algSelect.add(new Option(a, a)));
+        if (state.available_aead.includes("chacha20-poly1305")) algSelect.value = "chacha20-poly1305";
       }
       const kekSelect = document.getElementById("promote-kek");
       if (kekSelect.options.length === 0) {
         state.available_kek.forEach(k => kekSelect.add(new Option(k, k)));
+        if (state.available_kek.includes("kw-x25519-mlkem768")) kekSelect.value = "kw-x25519-mlkem768";
       }
+
+      // Update guided tour step highlights
+      const hasRecords = state.total_records > 0;
+      const hasDeprecated = Object.values(state.policy.rules).some(r => r.status === "deprecated");
+      const hasRevoked = Object.values(state.policy.rules).some(r => r.status === "revoked");
+      const allOnActive = hasRecords && Object.keys(state.inventory_by_alg).length === 1 && state.inventory_by_alg[state.policy.active_alg] === state.total_records;
+      document.getElementById("step-1").classList.toggle("done", hasRecords);
+      document.getElementById("step-2").classList.toggle("done", hasDeprecated || hasRevoked);
+      document.getElementById("step-3").classList.toggle("done", (hasDeprecated || hasRevoked) && allOnActive);
+      document.getElementById("step-4").classList.toggle("done", hasRevoked && allOnActive);
 
       const bars = document.getElementById("inventory-bars");
       bars.innerHTML = "";
