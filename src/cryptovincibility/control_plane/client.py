@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 import urllib.request
 from pathlib import Path
 from typing import Any, Protocol
@@ -57,7 +59,20 @@ class ControlPlaneClient:
         self.public_key_bytes = public_key_bytes
         self.transport = transport or UrllibTransport(base_url)
         self.cache_path = Path(cache_path) if cache_path else None
-        self._last_seq: int = 0
+        self._last_seq: int = self._load_cached_seq()
+
+    def _load_cached_seq(self) -> int:
+        if self.cache_path is None or not self.cache_path.exists():
+            return 0
+        try:
+            cached = SignedPolicyBundle.from_dict(
+                json.loads(self.cache_path.read_text(encoding="utf-8"))
+            )
+            if self.public_key_bytes is not None:
+                cached.verify(self.public_key_bytes)
+            return cached.seq
+        except Exception:
+            return 0
 
     def _headers(self) -> dict[str, str]:
         return {"X-API-Key": self.api_key}
@@ -95,6 +110,10 @@ class ControlPlaneClient:
                 self.cache_path.write_text(
                     json.dumps(bundle.to_dict(), indent=2) + "\n", encoding="utf-8"
                 )
+                try:
+                    os.chmod(self.cache_path, stat.S_IRUSR | stat.S_IWUSR)
+                except OSError:
+                    pass
             return policy
         except CryptoPolicyError:
             raise

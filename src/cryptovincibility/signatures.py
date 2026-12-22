@@ -205,7 +205,9 @@ class SignatureEnvelope:
         return json.dumps(self.to_dict(), separators=(",", ":"), sort_keys=True)
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> SignatureEnvelope:
+    def from_dict(cls, data: dict[str, Any], _depth: int = 0) -> SignatureEnvelope:
+        if _depth > 16:
+            raise EnvelopeError("Countersignature nesting exceeds maximum depth (16)")
         for key in ("v", "alg", "kid", "payload_hash", "signature", "signed_at"):
             if key not in data:
                 raise EnvelopeError(f"Missing required signature field: {key}")
@@ -218,7 +220,8 @@ class SignatureEnvelope:
             signature=_b64d(str(data["signature"])),
             signed_at=str(data["signed_at"]),
             countersignatures=tuple(
-                cls.from_dict(item) for item in data.get("countersignatures", [])
+                cls.from_dict(item, _depth=_depth + 1)
+                for item in data.get("countersignatures", [])
             ),
             tsa_token=TimestampToken.from_dict(tsa_raw) if tsa_raw else None,
         )

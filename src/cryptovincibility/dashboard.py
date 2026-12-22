@@ -233,8 +233,7 @@ _DASHBOARD_HTML = """<!doctype html>
     const SESSION_TOKEN = "__SESSION_TOKEN__";
 
     async function api(path, method = "GET", body = null) {
-      const headers = { "Content-Type": "application/json" };
-      if (method !== "GET") headers["X-Session-Token"] = SESSION_TOKEN;
+      const headers = { "Content-Type": "application/json", "X-Session-Token": SESSION_TOKEN };
       const opts = { method, headers };
       if (body !== null) opts.body = JSON.stringify(body);
       const res = await fetch(path, opts);
@@ -590,11 +589,20 @@ def create_dashboard_server(
                 return False
             return True
 
+        def _send_security_headers(self) -> None:
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+            )
+
         def _send_json(self, status: int, payload: dict[str, Any]) -> None:
             body = json.dumps(payload).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            self._send_security_headers()
             self.end_headers()
             self.wfile.write(body)
 
@@ -615,9 +623,14 @@ def create_dashboard_server(
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
+                self._send_security_headers()
                 self.end_headers()
                 self.wfile.write(body)
             elif self.path == "/api/state":
+                token = self.headers.get("X-Session-Token") or ""
+                if not hmac.compare_digest(token, resolved_token):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Missing or invalid X-Session-Token"})
+                    return
                 self._send_json(HTTPStatus.OK, controller.get_state())
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})

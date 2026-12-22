@@ -89,7 +89,10 @@ def test_dashboard_http_lifecycle_and_csrf_protection(tmp_path: Path) -> None:
         assert status == 200
         assert rev["revoked"] == "aes-128-gcm"
 
-        status, state = _req(port, "/api/state")
+        status_unauth_state, _ = _req(port, "/api/state")
+        assert status_unauth_state == 403
+
+        status, state = _req(port, "/api/state", token=token)
         assert status == 200
         assert state["inventory_by_alg"] == {"chacha20-poly1305": 3}
         assert state["policy"]["rules"]["aes-128-gcm"]["status"] == "revoked"

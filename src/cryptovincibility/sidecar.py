@@ -9,7 +9,7 @@ from typing import Any
 
 from cryptography.exceptions import InvalidTag
 from fastapi import Depends, FastAPI, Header, HTTPException, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .blind_index import BlindIndex
 from .engine import CryptoEngine
@@ -26,19 +26,19 @@ def _b64d(text: str) -> bytes:
 
 
 class EncryptRequest(BaseModel):
-    plaintext_b64: str
-    aad_b64: str = ""
+    plaintext_b64: str = Field(..., max_length=10_000_000)
+    aad_b64: str = Field("", max_length=65_536)
     compact: bool = False
 
 
 class DecryptRequest(BaseModel):
-    envelope_json: str | None = None
-    envelope_compact_b64: str | None = None
-    aad_b64: str = ""
+    envelope_json: str | None = Field(None, max_length=10_000_000)
+    envelope_compact_b64: str | None = Field(None, max_length=10_000_000)
+    aad_b64: str = Field("", max_length=65_536)
 
 
 class BlindIndexRequest(BaseModel):
-    value: str
+    value: str = Field(..., max_length=4_096)
     case_insensitive: bool = True
 
 
