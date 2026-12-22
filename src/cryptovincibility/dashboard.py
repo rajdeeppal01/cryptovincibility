@@ -146,6 +146,31 @@ _DASHBOARD_HTML = """<!doctype html>
     <h1>Upgradable Cryptography</h1>
     <p class="subtitle">Swap weakened encryption algorithms like a routine software upgrade—zero downtime, zero data loss.</p>
 
+    <div class="card" id="exec-card" style="border-color: var(--accent);">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.75rem;">
+        <div>
+          <div class="label" style="color: var(--accent);">Executive Summary (Board &amp; Audit View)</div>
+          <div id="exec-status" class="value" style="margin-top:0.35rem;">—</div>
+          <div id="exec-subtitle" class="hint">Plain-English compliance &amp; quantum-readiness status for leadership</div>
+        </div>
+        <button onclick="downloadReport()" style="border-color: var(--accent); color: var(--accent);">Download Executive Audit Report</button>
+      </div>
+      <div class="grid" style="margin-top:1rem; margin-bottom:0;">
+        <div>
+          <div class="label">Audit Readiness</div>
+          <div class="value" id="exec-readiness">—</div>
+        </div>
+        <div>
+          <div class="label">Quantum-Safe Data</div>
+          <div class="value" id="exec-pq">—</div>
+        </div>
+        <div>
+          <div class="label">Records at Risk</div>
+          <div class="value" id="exec-risk">0</div>
+        </div>
+      </div>
+    </div>
+
     <div class="guide">
       <div class="label" style="color: var(--accent);">New here? Try the 4-Step Guided Tour</div>
       <div class="steps">
@@ -251,6 +276,13 @@ _DASHBOARD_HTML = """<!doctype html>
       document.getElementById("active-alg").textContent = state.policy.active_alg;
       document.getElementById("active-kid").textContent = state.policy.active_kid;
       document.getElementById("total-records").textContent = state.total_records;
+
+      if (state.executive) {
+        document.getElementById("exec-status").textContent = state.executive.compliance_status;
+        document.getElementById("exec-readiness").textContent = state.executive.readiness_score + "%";
+        document.getElementById("exec-pq").textContent = state.executive.quantum_safe_pct + "%";
+        document.getElementById("exec-risk").textContent = state.executive.at_risk_count;
+      }
 
       const algSelect = document.getElementById("promote-alg");
       if (algSelect.options.length === 0) {
@@ -409,6 +441,27 @@ _DASHBOARD_HTML = """<!doctype html>
       } catch (e) { setLog("Error: " + e.message); }
     }
 
+    async function downloadReport() {
+      try {
+        const res = await fetch("/api/report", {
+          method: "GET",
+          headers: { "X-Session-Token": SESSION_TOKEN },
+        });
+        if (!res.ok) throw new Error("Failed to generate report");
+        const text = await res.text();
+        const blob = new Blob([text], { type: "text/markdown;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "cryptovincibility-audit-report.md";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        setLog("Downloaded executive audit report (cryptovincibility-audit-report.md).");
+      } catch (e) { setLog("Error: " + e.message); }
+    }
+
     refresh();
   </script>
 </body>
@@ -465,14 +518,40 @@ class DashboardController:
                 }
                 for r in records[:20]
             ]
+            total = len(records)
+            at_risk = sum(
+                1
+                for r in records
+                if r.envelope.alg == "aes-128-gcm"
+                or policy.status_for(r.envelope.alg).value in ("deprecated", "quarantine", "revoked")
+            )
+            pq_safe = sum(1 for r in records if r.envelope.kek_alg == "kw-x25519-mlkem768")
+            readiness_score = round(((total - at_risk) / total) * 100) if total else 100
+            pq_pct = round((pq_safe / total) * 100) if total else 0
+            if total == 0:
+                comp_status = "NO DATA (Seed sample records to test)"
+            elif at_risk > 0:
+                comp_status = f"ACTION REQUIRED ({at_risk} legacy records at risk)"
+            elif pq_pct == 100:
+                comp_status = "COMPLIANT & QUANTUM-READY"
+            else:
+                comp_status = "COMPLIANT (CLASSICAL)"
+
             return {
                 "policy": json.loads(policy.to_json()),
                 "inventory_by_alg": dict(by_alg),
                 "inventory_by_kek": dict(by_kek),
-                "total_records": len(records),
+                "total_records": total,
                 "records": record_previews,
                 "available_aead": self.registry.aead_algorithms,
                 "available_kek": self.registry.key_wrap_algorithms,
+                "executive": {
+                    "readiness_score": readiness_score,
+                    "quantum_safe_count": pq_safe,
+                    "quantum_safe_pct": pq_pct,
+                    "at_risk_count": at_risk,
+                    "compliance_status": comp_status,
+                },
             }
 
     def seed(self, count: int = 5) -> dict[str, Any]:
@@ -558,6 +637,32 @@ class DashboardController:
                 "verified_at": datetime.now(timezone.utc).isoformat(),
             }
 
+    def generate_audit_report(self) -> str:
+        """Generate a plain-English executive compliance & readiness report."""
+        state = self.get_state()
+        proof = self.verify_all()
+        ex = state["executive"]
+        return "\n".join(
+            [
+                "# Executive Cryptography & Compliance Report",
+                "",
+                f"- **Generated (UTC):** {proof['verified_at']}",
+                f"- **Overall Status:** {ex['compliance_status']}",
+                f"- **Audit Readiness Score:** {ex['readiness_score']}%",
+                f"- **Quantum-Safe Coverage:** {ex['quantum_safe_pct']}% ({ex['quantum_safe_count']}/{state['total_records']} records)",
+                f"- **Records at Risk (Legacy/Deprecated):** {ex['at_risk_count']}",
+                f"- **Decryption Verification:** {proof['verified_count']}/{proof['total_records']} records verified intact",
+                "",
+                "## Active Protection Policy",
+                f"- **Active Data Cipher:** `{state['policy']['active_alg']}`",
+                f"- **Active Master Key ID:** `{state['policy']['active_kid']}`",
+                "",
+                "## Cipher Distribution",
+                *[f"- `{alg}`: {cnt} records" for alg, cnt in state["inventory_by_alg"].items()],
+                "",
+            ]
+        )
+
 
 def create_dashboard_server(
     policy_path: str = "policy.json",
@@ -632,6 +737,19 @@ def create_dashboard_server(
                     self._send_json(HTTPStatus.FORBIDDEN, {"error": "Missing or invalid X-Session-Token"})
                     return
                 self._send_json(HTTPStatus.OK, controller.get_state())
+            elif self.path == "/api/report":
+                token = self.headers.get("X-Session-Token") or ""
+                if not hmac.compare_digest(token, resolved_token):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Missing or invalid X-Session-Token"})
+                    return
+                report_md = controller.generate_audit_report().encode("utf-8")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/markdown; charset=utf-8")
+                self.send_header("Content-Disposition", 'attachment; filename="cryptovincibility-audit-report.md"')
+                self.send_header("Content-Length", str(len(report_md)))
+                self._send_security_headers()
+                self.end_headers()
+                self.wfile.write(report_md)
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 

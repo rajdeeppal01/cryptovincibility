@@ -98,6 +98,19 @@ def test_dashboard_http_lifecycle_and_csrf_protection(tmp_path: Path) -> None:
         assert state["policy"]["rules"]["aes-128-gcm"]["status"] == "revoked"
         assert len(state["records"]) == 3
         assert state["records"][0]["wrapped_dek_bytes"] == 1180
+        assert state["executive"]["readiness_score"] == 100
+        assert state["executive"]["quantum_safe_pct"] == 100
+        assert state["executive"]["compliance_status"] == "COMPLIANT & QUANTUM-READY"
+
+        # Executive Audit Report download
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", "/api/report", headers={"X-Session-Token": token})
+        rep = conn.getresponse()
+        rep_text = rep.read().decode("utf-8")
+        conn.close()
+        assert rep.status == 200
+        assert "COMPLIANT & QUANTUM-READY" in rep_text
+        assert "3/3 records verified intact" in rep_text
 
         status, proof = _req(port, "/api/verify", method="POST", payload={}, token=token)
         assert status == 200
