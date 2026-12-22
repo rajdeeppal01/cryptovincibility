@@ -1,5 +1,6 @@
 """cryptovincibility: Policy-driven upgradable cryptography (crypto-agility) in Python."""
 
+from .blind_index import BlindIndex
 from .dashboard import DashboardController, create_dashboard_server
 from .engine import CryptoEngine, EngineMetrics
 from .envelope import Envelope
@@ -24,6 +25,7 @@ from .migrator import (
 from .passwords import UpgradablePasswordHasher
 from .policy import AlgorithmRule, AlgorithmStatus, CryptoPolicy
 from .providers import AEADProvider, AlgorithmRegistry, KeyWrapProvider
+from .sidecar import create_sidecar_app
 from .signatures import (
     Ed25519SignatureProvider,
     MLDSA65SignatureProvider,
@@ -43,6 +45,7 @@ __all__ = [
     "AuditLogger",
     "AWSKMSAdapter",
     "BatchMigrator",
+    "BlindIndex",
     "CompositeKeyBackend",
     "CryptoEngine",
     "CryptoPolicy",
@@ -75,4 +78,5 @@ __all__ = [
     "UpgradablePasswordHasher",
     "UpgradableSigner",
     "create_dashboard_server",
+    "create_sidecar_app",
 ]

@@ -1,0 +1,109 @@
+"""Polyglot HTTP sidecar for non-Python services (Go, Node, Java, Rust)."""
+
+from __future__ import annotations
+
+import base64
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, status
+from pydantic import BaseModel
+
+from .blind_index import BlindIndex
+from .engine import CryptoEngine
+from .envelope import Envelope
+from .exceptions import CryptovincibilityError
+
+
+def _b64e(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
+def _b64d(text: str) -> bytes:
+    return base64.b64decode(text.encode("ascii"))
+
+
+class EncryptRequest(BaseModel):
+    plaintext_b64: str
+    aad_b64: str = ""
+    compact: bool = False
+
+
+class DecryptRequest(BaseModel):
+    envelope_json: str | None = None
+    envelope_compact_b64: str | None = None
+    aad_b64: str = ""
+
+
+class BlindIndexRequest(BaseModel):
+    value: str
+    case_insensitive: bool = True
+
+
+def create_sidecar_app(
+    engine: CryptoEngine,
+    blind_index: BlindIndex | None = None,
+) -> FastAPI:
+    """Create a localhost/VPC HTTP sidecar exposing CryptoEngine to any language."""
+    app = FastAPI(title="cryptovincibility Polyglot Sidecar", version="0.1.0")
+
+    @app.get("/v1/health")
+    def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "active_alg": engine.policy.active_alg,
+            "active_kid": engine.policy.active_kid,
+        }
+
+    @app.post("/v1/encrypt")
+    def encrypt(req: EncryptRequest) -> dict[str, Any]:
+        pt = _b64d(req.plaintext_b64)
+        aad = _b64d(req.aad_b64) if req.aad_b64 else b""
+        env = engine.encrypt(pt, aad=aad)
+        if req.compact:
+            return {"envelope_compact_b64": _b64e(env.to_compact_bytes()), "alg": env.alg, "kid": env.kid}
+        return {"envelope_json": env.to_json(), "alg": env.alg, "kid": env.kid}
+
+    def _parse_envelope(req: DecryptRequest) -> Envelope:
+        if req.envelope_compact_b64:
+            return Envelope.from_compact_bytes(_b64d(req.envelope_compact_b64))
+        if req.envelope_json:
+            return Envelope.from_json(req.envelope_json)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Provide `envelope_json` or `envelope_compact_b64`",
+        )
+
+    @app.post("/v1/decrypt")
+    def decrypt(req: DecryptRequest) -> dict[str, str]:
+        try:
+            env = _parse_envelope(req)
+            aad = _b64d(req.aad_b64) if req.aad_b64 else b""
+            pt = engine.decrypt(env, aad=aad)
+            return {"plaintext_b64": _b64e(pt)}
+        except CryptovincibilityError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    @app.post("/v1/decrypt-and-upgrade")
+    def decrypt_and_upgrade(req: DecryptRequest) -> dict[str, Any]:
+        try:
+            env = _parse_envelope(req)
+            aad = _b64d(req.aad_b64) if req.aad_b64 else b""
+            pt, upgraded = engine.decrypt_and_upgrade(env, aad=aad)
+            return {
+                "plaintext_b64": _b64e(pt),
+                "upgraded": upgraded is not None,
+                "upgraded_envelope_json": upgraded.to_json() if upgraded else None,
+            }
+        except CryptovincibilityError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    @app.post("/v1/blind-index")
+    def compute_blind_index(req: BlindIndexRequest) -> dict[str, Any]:
+        if blind_index is None:
+            raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail="BlindIndex not configured")
+        return {
+            "token": blind_index.compute(req.value, case_insensitive=req.case_insensitive),
+            "lookup_tokens": blind_index.lookup_tokens(req.value, case_insensitive=req.case_insensitive),
+        }
+
+    return app

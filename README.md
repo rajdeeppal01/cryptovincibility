@@ -12,6 +12,7 @@
 6. **External KMS Backends (`KMSBackend`, `CompositeKeyBackend`)**: Delegate DEK wrapping to AWS KMS (`AWSKMSAdapter`) or custom remote KMS/Vault clients without exposing KEKs in app memory, and migrate zero-downtime from local keyrings to KMS.
 7. **Upgradable Signatures (`UpgradableSigner`)**: Supports `ed25519` and post-quantum `ml-dsa-65` with timestamped countersignatures so historical signatures remain verifiable after legacy algorithms are revoked.
 8. **SaaS Control Plane (`control_plane`)**: Multi-tenant FastAPI server distributing Ed25519-signed policy bundles (`SignedPolicyBundle`) and collecting cipher/upgrade telemetry while plaintext and KEKs stay in the customer's VPC.
+9. **Scale & Polyglot Primitives**: Compact binary envelopes (`to_compact_bytes`), DEK session caching, cursor-batched resumable migration, `QUARANTINE` + `safe_revoke()`, rotatable `BlindIndex` tokens, and a Dockerized polyglot HTTP `sidecar` (`create_sidecar_app`) with zero vendor lock-in.
 
 ## Quickstart
 

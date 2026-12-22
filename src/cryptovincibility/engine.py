@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 from collections import Counter
 from dataclasses import dataclass, field
 
@@ -21,7 +22,21 @@ class EngineMetrics:
     encrypt_counts: Counter[str] = field(default_factory=Counter)
     decrypt_counts: Counter[str] = field(default_factory=Counter)
     upgrade_counts: Counter[str] = field(default_factory=Counter)
+    quarantine_hits: Counter[str] = field(default_factory=Counter)
     revoked_blocks: Counter[str] = field(default_factory=Counter)
+    dek_cache_hits: int = 0
+    dek_cache_misses: int = 0
+
+
+@dataclass
+class _CachedDEK:
+    alg_id: str
+    kid: str
+    kek_alg: str
+    dek: bytes
+    wrapped_dek: bytes
+    expires_at: float
+    uses: int = 0
 
 
 class CryptoEngine:
@@ -33,6 +48,8 @@ class CryptoEngine:
         keyring: KeyRing | None = None,
         registry: AlgorithmRegistry | None = None,
         backend: KeyBackend | None = None,
+        dek_cache_ttl_seconds: float = 0.0,
+        dek_cache_max_uses: int = 1000,
     ) -> None:
         self.policy = policy
         self.registry = registry or AlgorithmRegistry.default()
@@ -43,7 +60,41 @@ class CryptoEngine:
         else:
             raise ValueError("CryptoEngine requires either `keyring` or `backend`")
         self.keyring = keyring
+        self.dek_cache_ttl_seconds = dek_cache_ttl_seconds
+        self.dek_cache_max_uses = dek_cache_max_uses
+        self._cached_dek: _CachedDEK | None = None
         self.metrics = EngineMetrics()
+
+    def _get_or_wrap_dek(self, alg_id: str, kid: str, key_size: int, aad: bytes) -> tuple[bytes, str, bytes]:
+        # Only cache DEKs when AAD is not bound to the wrapped DEK (or when ttl > 0 and aad == b"")
+        now = time.monotonic()
+        if (
+            self.dek_cache_ttl_seconds > 0
+            and not aad
+            and self._cached_dek is not None
+            and self._cached_dek.alg_id == alg_id
+            and self._cached_dek.kid == kid
+            and self._cached_dek.expires_at > now
+            and self._cached_dek.uses < self.dek_cache_max_uses
+        ):
+            self._cached_dek.uses += 1
+            self.metrics.dek_cache_hits += 1
+            return self._cached_dek.dek, self._cached_dek.kek_alg, self._cached_dek.wrapped_dek
+
+        dek = os.urandom(key_size)
+        kek_alg, wrapped_dek = self.backend.wrap_dek(kid, dek, aad=aad)
+        self.metrics.dek_cache_misses += 1
+        if self.dek_cache_ttl_seconds > 0 and not aad:
+            self._cached_dek = _CachedDEK(
+                alg_id=alg_id,
+                kid=kid,
+                kek_alg=kek_alg,
+                dek=dek,
+                wrapped_dek=wrapped_dek,
+                expires_at=now + self.dek_cache_ttl_seconds,
+                uses=1,
+            )
+        return dek, kek_alg, wrapped_dek
 
     def encrypt(self, plaintext: bytes, aad: bytes = b"") -> Envelope:
         """Encrypt plaintext using the policy's active algorithm and key ID."""
@@ -51,9 +102,8 @@ class CryptoEngine:
         kid = self.policy.active_kid
 
         aead = self.registry.get_aead(alg_id)
-        dek = os.urandom(aead.key_size)
+        dek, kek_alg, wrapped_dek = self._get_or_wrap_dek(alg_id, kid, aead.key_size, aad)
         nonce, ciphertext = aead.encrypt(dek, plaintext, aad=aad)
-        kek_alg, wrapped_dek = self.backend.wrap_dek(kid, dek, aad=aad)
 
         self.metrics.encrypt_counts[alg_id] += 1
         return Envelope(
@@ -75,6 +125,8 @@ class CryptoEngine:
             raise RevokedAlgorithmError(
                 f"Algorithm '{envelope.alg}' is revoked by policy and cannot be decrypted"
             )
+        if status == AlgorithmStatus.QUARANTINE:
+            self.metrics.quarantine_hits[envelope.alg] += 1
 
         aead = self.registry.get_aead(envelope.alg)
         dek = self.backend.unwrap_dek(

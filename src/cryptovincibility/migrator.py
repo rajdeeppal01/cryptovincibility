@@ -7,6 +7,7 @@ import json
 import sqlite3
 from abc import ABC, abstractmethod
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -33,6 +34,16 @@ class StorageAdapter(ABC):
     @abstractmethod
     def save_record(self, record: StoredRecord) -> None:
         """Persist an updated record."""
+
+    def iter_batches(
+        self, batch_size: int = 500, after_id: str | None = None
+    ) -> Iterator[list[StoredRecord]]:
+        """Yield records in cursor-paginated batches to avoid OOM on large tables."""
+        records = sorted(self.iter_records(), key=lambda r: r.record_id)
+        if after_id is not None:
+            records = [r for r in records if r.record_id > after_id]
+        for idx in range(0, len(records), batch_size):
+            yield records[idx : idx + batch_size]
 
 
 class InMemoryStore(StorageAdapter):
@@ -69,7 +80,7 @@ class SQLiteStore(StorageAdapter):
 
     def iter_records(self) -> list[StoredRecord]:
         rows = self.conn.execute(
-            "SELECT id, envelope_json, aad FROM encrypted_records"
+            "SELECT id, envelope_json, aad FROM encrypted_records ORDER BY id"
         ).fetchall()
         return [
             StoredRecord(
@@ -79,6 +90,35 @@ class SQLiteStore(StorageAdapter):
             )
             for row in rows
         ]
+
+    def iter_batches(
+        self, batch_size: int = 500, after_id: str | None = None
+    ) -> Iterator[list[StoredRecord]]:
+        """Keyset-paginated SQLite streaming (`WHERE id > ? ORDER BY id LIMIT ?`)."""
+        cursor_id = after_id
+        while True:
+            if cursor_id is None:
+                rows = self.conn.execute(
+                    "SELECT id, envelope_json, aad FROM encrypted_records ORDER BY id LIMIT ?",
+                    (batch_size,),
+                ).fetchall()
+            else:
+                rows = self.conn.execute(
+                    "SELECT id, envelope_json, aad FROM encrypted_records WHERE id > ? ORDER BY id LIMIT ?",
+                    (cursor_id, batch_size),
+                ).fetchall()
+            if not rows:
+                break
+            batch = [
+                StoredRecord(
+                    record_id=row[0],
+                    envelope=Envelope.from_json(row[1]),
+                    aad=bytes(row[2]),
+                )
+                for row in rows
+            ]
+            yield batch
+            cursor_id = batch[-1].record_id
 
     def save_record(self, record: StoredRecord) -> None:
         self.conn.execute(
@@ -174,45 +214,73 @@ class BatchMigrator:
         self.audit_log = audit_log
 
     def inventory(self) -> dict[str, int]:
-        """Count stored records grouped by algorithm ID."""
+        """Count stored records grouped by algorithm ID using streaming batches."""
         counts: Counter[str] = Counter()
-        for rec in self.store.iter_records():
-            counts[rec.envelope.alg] += 1
+        for batch in self.store.iter_batches(batch_size=500):
+            for rec in batch:
+                counts[rec.envelope.alg] += 1
         return dict(counts)
 
+    def safe_revoke(self, alg_id: str) -> None:
+        """Pre-flight guarded revoke: refuses to revoke if any record still uses `alg_id`."""
+        remaining = self.inventory().get(alg_id, 0)
+        self.engine.policy.revoke_safe(alg_id, remaining_count=remaining)
+        if self.audit_log is not None:
+            self.audit_log.record("safe_revoke", {"alg_id": alg_id, "remaining": remaining})
+
     def migrate_all(
-        self, force_all_non_active: bool = False, dry_run: bool = False
+        self,
+        force_all_non_active: bool = False,
+        dry_run: bool = False,
+        batch_size: int = 500,
+        checkpoint_path: str | Path | None = None,
     ) -> MigrationReport:
-        """Upgrade all deprecated (or all non-active) records to the active suite."""
-        records = self.store.iter_records()
+        """Stream records in cursor-paginated batches with optional resumable checkpoints."""
+        ckpt_file = Path(checkpoint_path) if checkpoint_path else None
+        after_id: str | None = None
+        if ckpt_file is not None and ckpt_file.exists():
+            ckpt_data = json.loads(ckpt_file.read_text(encoding="utf-8"))
+            after_id = ckpt_data.get("last_record_id")
+
         before_counts: Counter[str] = Counter()
         after_counts: Counter[str] = Counter()
+        total_scanned = 0
         upgraded = 0
         skipped = 0
 
-        for rec in records:
-            before_counts[rec.envelope.alg] += 1
-            should_upgrade = self.engine.policy.needs_upgrade(rec.envelope.alg, rec.envelope.kid)
-            if force_all_non_active and (
-                rec.envelope.alg != self.engine.policy.active_alg
-                or rec.envelope.kid != self.engine.policy.active_kid
-            ):
-                should_upgrade = True
+        for batch in self.store.iter_batches(batch_size=batch_size, after_id=after_id):
+            for rec in batch:
+                total_scanned += 1
+                before_counts[rec.envelope.alg] += 1
+                should_upgrade = self.engine.policy.needs_upgrade(
+                    rec.envelope.alg, rec.envelope.kid
+                )
+                if force_all_non_active and (
+                    rec.envelope.alg != self.engine.policy.active_alg
+                    or rec.envelope.kid != self.engine.policy.active_kid
+                ):
+                    should_upgrade = True
 
-            if should_upgrade:
-                if not dry_run:
-                    new_env = self.engine.rewrap(rec.envelope, aad=rec.aad)
-                    self.store.save_record(
-                        StoredRecord(record_id=rec.record_id, envelope=new_env, aad=rec.aad)
-                    )
-                after_counts[self.engine.policy.active_alg] += 1
-                upgraded += 1
-            else:
-                after_counts[rec.envelope.alg] += 1
-                skipped += 1
+                if should_upgrade:
+                    if not dry_run:
+                        new_env = self.engine.rewrap(rec.envelope, aad=rec.aad)
+                        self.store.save_record(
+                            StoredRecord(record_id=rec.record_id, envelope=new_env, aad=rec.aad)
+                        )
+                    after_counts[self.engine.policy.active_alg] += 1
+                    upgraded += 1
+                else:
+                    after_counts[rec.envelope.alg] += 1
+                    skipped += 1
+
+            if ckpt_file is not None and not dry_run and batch:
+                ckpt_file.write_text(
+                    json.dumps({"last_record_id": batch[-1].record_id}),
+                    encoding="utf-8",
+                )
 
         report = MigrationReport(
-            total_scanned=len(records),
+            total_scanned=total_scanned,
             upgraded=upgraded,
             skipped=skipped,
             by_algorithm_before=dict(before_counts),
@@ -224,6 +292,7 @@ class BatchMigrator:
                 "batch_migration",
                 {
                     "dry_run": dry_run,
+                    "batch_size": batch_size,
                     "total_scanned": report.total_scanned,
                     "upgraded": report.upgraded,
                     "skipped": report.skipped,

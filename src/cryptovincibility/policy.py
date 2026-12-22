@@ -14,6 +14,7 @@ class AlgorithmStatus(str, Enum):
     ACTIVE = "active"
     ALLOWED = "allowed"
     DEPRECATED = "deprecated"
+    QUARANTINE = "quarantine"
     REVOKED = "revoked"
 
 
@@ -72,7 +73,7 @@ class CryptoPolicy:
         """Return True if an envelope should be re-encrypted to the active suite."""
         if kid != self.active_kid and kid in self.deprecated_kids:
             return True
-        return self.status_for(alg_id) == AlgorithmStatus.DEPRECATED
+        return self.status_for(alg_id) in (AlgorithmStatus.DEPRECATED, AlgorithmStatus.QUARANTINE)
 
     def promote(
         self,
@@ -110,6 +111,25 @@ class CryptoPolicy:
         if alg_id == self.active_alg:
             raise CryptoPolicyError("Cannot revoke the currently active algorithm; promote another first")
         self.rules[alg_id] = AlgorithmRule(alg_id=alg_id, status=AlgorithmStatus.REVOKED)
+
+    def quarantine(self, alg_id: str) -> None:
+        """Place an algorithm into alert-only quarantine before hard revocation."""
+        if alg_id == self.active_alg:
+            raise CryptoPolicyError("Cannot quarantine the currently active algorithm")
+        existing = self.rules.get(alg_id)
+        self.rules[alg_id] = AlgorithmRule(
+            alg_id=alg_id,
+            status=AlgorithmStatus.QUARANTINE,
+            sunset_at=existing.sunset_at if existing else None,
+        )
+
+    def revoke_safe(self, alg_id: str, remaining_count: int) -> None:
+        """Pre-flight guarded revoke: refuses to kill an algorithm if records still remain."""
+        if remaining_count > 0:
+            raise CryptoPolicyError(
+                f"Refusing to revoke '{alg_id}': {remaining_count} records still depend on it"
+            )
+        self.revoke(alg_id)
 
     def past_sunset_algorithms(self, now: datetime | None = None) -> list[str]:
         return [

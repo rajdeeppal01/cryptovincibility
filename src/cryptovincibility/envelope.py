@@ -5,12 +5,14 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import struct
 from dataclasses import dataclass
 from typing import Any
 
 from .exceptions import EnvelopeError
 
 ENVELOPE_VERSION = 1
+_COMPACT_MAGIC = b"CV01"
 
 
 def _b64e(data: bytes) -> str:
@@ -64,6 +66,55 @@ class Envelope:
 
     def to_bytes(self) -> bytes:
         return self.to_json().encode("utf-8")
+
+    def to_compact_bytes(self) -> bytes:
+        """Serialize to compact binary format (no JSON/base64 overhead)."""
+        parts = [
+            self.alg.encode("utf-8"),
+            self.kid.encode("utf-8"),
+            self.kek_alg.encode("utf-8"),
+            self.wrapped_dek,
+            self.nonce,
+            self.ciphertext,
+            self.aad_hash.encode("utf-8"),
+        ]
+        out = bytearray(_COMPACT_MAGIC)
+        out.append(self.v)
+        for part in parts:
+            out.extend(struct.pack(">I", len(part)))
+            out.extend(part)
+        return bytes(out)
+
+    @classmethod
+    def from_compact_bytes(cls, raw: bytes) -> Envelope:
+        if len(raw) < 5 or raw[:4] != _COMPACT_MAGIC:
+            raise EnvelopeError("Invalid compact envelope magic header")
+        version = raw[4]
+        if version != ENVELOPE_VERSION:
+            raise EnvelopeError(f"Unsupported envelope version: {version}")
+        offset = 5
+        fields: list[bytes] = []
+        for _ in range(7):
+            if offset + 4 > len(raw):
+                raise EnvelopeError("Truncated compact envelope header")
+            (length,) = struct.unpack(">I", raw[offset : offset + 4])
+            offset += 4
+            if offset + length > len(raw):
+                raise EnvelopeError("Truncated compact envelope payload")
+            fields.append(raw[offset : offset + length])
+            offset += length
+        if offset != len(raw):
+            raise EnvelopeError("Trailing bytes in compact envelope")
+        return cls(
+            v=version,
+            alg=fields[0].decode("utf-8"),
+            kid=fields[1].decode("utf-8"),
+            kek_alg=fields[2].decode("utf-8"),
+            wrapped_dek=fields[3],
+            nonce=fields[4],
+            ciphertext=fields[5],
+            aad_hash=fields[6].decode("utf-8"),
+        )
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Envelope:
