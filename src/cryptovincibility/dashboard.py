@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import threading
 from collections import Counter
+from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -130,6 +132,7 @@ _DASHBOARD_HTML = """<!doctype html>
       <div class="actions" style="margin-top: 0.75rem;">
         <button onclick="seedRecords()">+ Seed 5 Records</button>
         <button class="primary" onclick="migrateAll()">Batch Migrate Deprecated</button>
+        <button onclick="verifyAll()" style="border-color: var(--green); color: var(--green);">✓ Verify &amp; Decrypt All</button>
         <select id="promote-alg"></select>
         <select id="promote-kek"></select>
         <input id="promote-kid" placeholder="New Key ID (e.g. kek-v2)" />
@@ -138,9 +141,25 @@ _DASHBOARD_HTML = """<!doctype html>
       <div id="log">Ready.</div>
     </div>
 
+    <div class="card" id="proof-card" style="display:none; border-color: var(--green);">
+      <div class="label" style="color: var(--green);">Live Cryptographic Proof</div>
+      <div id="proof-summary" class="value" style="font-size:1.1rem; margin-top:0.4rem;"></div>
+      <div id="proof-details" style="margin-top:0.6rem; font-family: ui-monospace, monospace; font-size:0.85rem; color: var(--muted);"></div>
+    </div>
+
     <div class="card">
       <div class="label">Stored Cipher Inventory</div>
       <div id="inventory-bars" style="margin-top: 0.75rem;"></div>
+    </div>
+
+    <div class="card">
+      <div class="label">Live Encrypted Envelopes (vault.db)</div>
+      <table>
+        <thead>
+          <tr><th>ID</th><th>AEAD</th><th>Key ID</th><th>KEK Wrap</th><th>Wrapped DEK</th><th>Ciphertext Preview</th></tr>
+        </thead>
+        <tbody id="record-rows"></tbody>
+      </table>
     </div>
 
     <div class="card">
@@ -214,6 +233,24 @@ _DASHBOARD_HTML = """<!doctype html>
             <td>${canRevoke ? `<button class="danger" onclick="revokeAlg('${alg}')">Revoke</button>` : "—"}</td>
           </tr>`;
       }
+
+      const recRows = document.getElementById("record-rows");
+      recRows.innerHTML = "";
+      if (!state.records || state.records.length === 0) {
+        recRows.innerHTML = '<tr><td colspan="6" style="color: var(--muted);">No envelopes in vault.db yet.</td></tr>';
+      } else {
+        for (const r of state.records) {
+          recRows.innerHTML += `
+            <tr style="font-family: ui-monospace, monospace; font-size:0.84rem;">
+              <td>${r.id}</td>
+              <td>${r.alg}</td>
+              <td>${r.kid}</td>
+              <td>${r.kek_alg}</td>
+              <td>${r.wrapped_dek_bytes} B</td>
+              <td style="color: var(--muted);">${r.ct_preview}</td>
+            </tr>`;
+        }
+      }
     }
 
     async function seedRecords() {
@@ -249,6 +286,22 @@ _DASHBOARD_HTML = """<!doctype html>
         await api("/api/revoke", "POST", { alg });
         setLog("Revoked " + alg + " (kill-switch active).");
         await refresh();
+      } catch (e) { setLog("Error: " + e.message); }
+    }
+
+    async function verifyAll() {
+      try {
+        const res = await api("/api/verify", "POST", {});
+        const card = document.getElementById("proof-card");
+        card.style.display = "block";
+        card.style.borderColor = res.all_upgraded_to_active ? "var(--green)" : "var(--amber)";
+        document.getElementById("proof-summary").textContent =
+          `PROVEN: ${res.verified_count}/${res.total_records} records decrypted cleanly` +
+          (res.all_upgraded_to_active ? ` (100% on active suite ${res.active_alg})` : ` (${res.non_active_remaining} not yet on ${res.active_alg})`);
+        const samples = res.samples.map(s => `${s.id} -> "${s.plaintext}"`).join(" | ");
+        document.getElementById("proof-details").textContent =
+          `Verified at ${res.verified_at} | Samples: ${samples || "none"}`;
+        setLog("Verification complete: " + res.verified_count + "/" + res.total_records + " decrypted.");
       } catch (e) { setLog("Error: " + e.message); }
     }
 
@@ -297,11 +350,23 @@ class DashboardController:
                 store.close()
             by_alg = Counter(r.envelope.alg for r in records)
             by_kek = Counter(r.envelope.kek_alg for r in records)
+            record_previews = [
+                {
+                    "id": r.record_id,
+                    "alg": r.envelope.alg,
+                    "kid": r.envelope.kid,
+                    "kek_alg": r.envelope.kek_alg,
+                    "wrapped_dek_bytes": len(r.envelope.wrapped_dek),
+                    "ct_preview": base64.urlsafe_b64encode(r.envelope.ciphertext)[:18].decode("ascii") + "...",
+                }
+                for r in records[:20]
+            ]
             return {
                 "policy": json.loads(policy.to_json()),
                 "inventory_by_alg": dict(by_alg),
                 "inventory_by_kek": dict(by_kek),
                 "total_records": len(records),
+                "records": record_previews,
                 "available_aead": self.registry.aead_algorithms,
                 "available_kek": self.registry.key_wrap_algorithms,
             }
@@ -354,6 +419,38 @@ class DashboardController:
             policy.revoke(alg)
             self._save(policy, keyring)
             return {"revoked": alg}
+
+    def verify_all(self) -> dict[str, Any]:
+        with self._lock:
+            policy, keyring = self._load()
+            engine = CryptoEngine(policy=policy, keyring=keyring, registry=self.registry)
+            store = SQLiteStore(self.db_path)
+            try:
+                records = store.iter_records()
+            finally:
+                store.close()
+
+            verified = 0
+            non_active = 0
+            samples: list[dict[str, str]] = []
+            for rec in records:
+                pt = engine.decrypt(rec.envelope, aad=rec.aad)
+                verified += 1
+                if rec.envelope.alg != policy.active_alg or rec.envelope.kid != policy.active_kid:
+                    non_active += 1
+                if len(samples) < 3:
+                    samples.append({"id": rec.record_id, "plaintext": pt.decode("utf-8", errors="replace")})
+
+            return {
+                "verified_count": verified,
+                "total_records": len(records),
+                "active_alg": policy.active_alg,
+                "active_kid": policy.active_kid,
+                "non_active_remaining": non_active,
+                "all_upgraded_to_active": len(records) > 0 and non_active == 0,
+                "samples": samples,
+                "verified_at": datetime.now(timezone.utc).isoformat(),
+            }
 
 
 def create_dashboard_server(
@@ -414,6 +511,8 @@ def create_dashboard_server(
                     self._send_json(HTTPStatus.OK, controller.migrate())
                 elif self.path == "/api/revoke":
                     self._send_json(HTTPStatus.OK, controller.revoke(str(data["alg"])))
+                elif self.path == "/api/verify":
+                    self._send_json(HTTPStatus.OK, controller.verify_all())
                 else:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
             except (CryptovincibilityError, KeyError, ValueError) as exc:

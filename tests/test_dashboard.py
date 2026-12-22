@@ -64,6 +64,15 @@ def test_dashboard_http_lifecycle(tmp_path: Path) -> None:
         assert status == 200
         assert state["inventory_by_alg"] == {"chacha20-poly1305": 3}
         assert state["policy"]["rules"]["aes-128-gcm"]["status"] == "revoked"
+        assert len(state["records"]) == 3
+        assert state["records"][0]["wrapped_dek_bytes"] == 1180
+
+        status, proof = _req(port, "/api/verify", method="POST", payload={})
+        assert status == 200
+        assert proof["verified_count"] == 3
+        assert proof["total_records"] == 3
+        assert proof["all_upgraded_to_active"] is True
+        assert proof["samples"][0]["plaintext"].startswith("sample-secret-")
     finally:
         server.shutdown()
         server.server_close()
