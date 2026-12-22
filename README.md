@@ -11,6 +11,7 @@
 5. **Upgradable Password Hashing (`UpgradablePasswordHasher`)**: Combines lazy re-hashing on login (`pbkdf2_sha256` -> `scrypt`) with outer AEAD envelope peppering so dormant accounts still benefit from cipher/key rotations.
 6. **External KMS Backends (`KMSBackend`, `CompositeKeyBackend`)**: Delegate DEK wrapping to AWS KMS (`AWSKMSAdapter`) or custom remote KMS/Vault clients without exposing KEKs in app memory, and migrate zero-downtime from local keyrings to KMS.
 7. **Upgradable Signatures (`UpgradableSigner`)**: Supports `ed25519` and post-quantum `ml-dsa-65` with timestamped countersignatures so historical signatures remain verifiable after legacy algorithms are revoked.
+8. **SaaS Control Plane (`control_plane`)**: Multi-tenant FastAPI server distributing Ed25519-signed policy bundles (`SignedPolicyBundle`) and collecting cipher/upgrade telemetry while plaintext and KEKs stay in the customer's VPC.
 
 ## Quickstart
 
