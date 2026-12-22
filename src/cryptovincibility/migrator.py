@@ -37,6 +37,13 @@ class StorageAdapter(ABC):
     def save_record(self, record: StoredRecord) -> None:
         """Persist an updated record."""
 
+    def save_if_unchanged(
+        self, record: StoredRecord, expected_old_envelope: Envelope
+    ) -> bool:
+        """Optimistic CAS update: only write if the stored envelope hasn't changed."""
+        self.save_record(record)
+        return True
+
     def iter_batches(
         self, batch_size: int = 500, after_id: str | None = None
     ) -> Iterator[list[StoredRecord]]:
@@ -59,6 +66,15 @@ class InMemoryStore(StorageAdapter):
 
     def save_record(self, record: StoredRecord) -> None:
         self._records[record.record_id] = record
+
+    def save_if_unchanged(
+        self, record: StoredRecord, expected_old_envelope: Envelope
+    ) -> bool:
+        current = self._records.get(record.record_id)
+        if current is None or current.envelope != expected_old_envelope:
+            return False
+        self._records[record.record_id] = record
+        return True
 
     def get(self, record_id: str) -> StoredRecord:
         return self._records[record_id]
@@ -134,6 +150,16 @@ class SQLiteStore(StorageAdapter):
             (record.record_id, record.envelope.to_json(), record.aad),
         )
         self.conn.commit()
+
+    def save_if_unchanged(
+        self, record: StoredRecord, expected_old_envelope: Envelope
+    ) -> bool:
+        cur = self.conn.execute(
+            "UPDATE encrypted_records SET envelope_json = ? WHERE id = ? AND envelope_json = ?",
+            (record.envelope.to_json(), record.record_id, expected_old_envelope.to_json()),
+        )
+        self.conn.commit()
+        return cur.rowcount == 1
 
     def close(self) -> None:
         self.conn.close()
@@ -215,6 +241,20 @@ class SQLColumnStore(StorageAdapter):
         self.conn.execute(sql, (record.envelope.to_json(), record.record_id))
         self.conn.commit()
 
+    def save_if_unchanged(
+        self, record: StoredRecord, expected_old_envelope: Envelope
+    ) -> bool:
+        sql = (
+            f"UPDATE {self.table} SET {self.enc_col} = {self._ph} "
+            f"WHERE {self.pk_col} = {self._ph} AND {self.enc_col} = {self._ph}"
+        )
+        cur = self.conn.execute(
+            sql,
+            (record.envelope.to_json(), record.record_id, expected_old_envelope.to_json()),
+        )
+        self.conn.commit()
+        return cur.rowcount == 1
+
 
 @dataclass(frozen=True, slots=True)
 class MigrationReport:
@@ -224,6 +264,7 @@ class MigrationReport:
     by_algorithm_before: dict[str, int]
     by_algorithm_after: dict[str, int]
     dry_run: bool = False
+    concurrent_skips: int = 0
 
 
 class AuditLogger:
@@ -300,10 +341,23 @@ class BatchMigrator:
                 counts[rec.envelope.alg] += 1
         return dict(counts)
 
-    def safe_revoke(self, alg_id: str) -> None:
-        """Pre-flight guarded revoke: refuses to revoke if any record still uses `alg_id`."""
+    def safe_revoke(
+        self,
+        alg_id: str,
+        now: datetime | None = None,
+        force_ignore_backups: bool = False,
+    ) -> None:
+        """Pre-flight guarded revoke: checks live records AND backup retention hold."""
         remaining = self.inventory().get(alg_id, 0)
-        self.engine.policy.revoke_safe(alg_id, remaining_count=remaining)
+        rule = self.engine.policy.rules.get(alg_id)
+        if remaining == 0 and rule is not None and rule.drained_at is None:
+            self.engine.policy.mark_drained(alg_id, drained_at=now)
+        self.engine.policy.revoke_safe(
+            alg_id,
+            remaining_count=remaining,
+            now=now,
+            force_ignore_backups=force_ignore_backups,
+        )
         if self.audit_log is not None:
             self.audit_log.record("safe_revoke", {"alg_id": alg_id, "remaining": remaining})
 
@@ -327,6 +381,7 @@ class BatchMigrator:
         total_scanned = 0
         upgraded = 0
         skipped = 0
+        concurrent_skips = 0
 
         for batch in self.store.iter_batches(batch_size=batch_size, after_id=after_id):
             for rec in batch:
@@ -344,11 +399,19 @@ class BatchMigrator:
                 if should_upgrade:
                     if not dry_run:
                         new_env = self.engine.rewrap(rec.envelope, aad=rec.aad)
-                        self.store.save_record(
-                            StoredRecord(record_id=rec.record_id, envelope=new_env, aad=rec.aad)
+                        updated = self.store.save_if_unchanged(
+                            StoredRecord(record_id=rec.record_id, envelope=new_env, aad=rec.aad),
+                            expected_old_envelope=rec.envelope,
                         )
-                    after_counts[self.engine.policy.active_alg] += 1
-                    upgraded += 1
+                        if updated:
+                            after_counts[new_env.alg] += 1
+                            upgraded += 1
+                        else:
+                            concurrent_skips += 1
+                            after_counts[self.engine.policy.active_alg] += 1
+                    else:
+                        after_counts[self.engine.policy.active_alg] += 1
+                        upgraded += 1
                 else:
                     after_counts[rec.envelope.alg] += 1
                     skipped += 1
@@ -368,6 +431,7 @@ class BatchMigrator:
             by_algorithm_before=dict(before_counts),
             by_algorithm_after=dict(after_counts),
             dry_run=dry_run,
+            concurrent_skips=concurrent_skips,
         )
         if self.audit_log is not None:
             self.audit_log.record(

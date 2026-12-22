@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 
 from .exceptions import CryptoPolicyError
@@ -25,12 +25,21 @@ class AlgorithmRule:
     alg_id: str
     status: AlgorithmStatus
     sunset_at: datetime | None = None
+    drained_at: datetime | None = None
 
     def is_past_sunset(self, now: datetime | None = None) -> bool:
         if self.sunset_at is None:
             return False
         current = now or datetime.now(timezone.utc)
         return current >= self.sunset_at
+
+    def backup_hold_elapsed(self, retention_days: int, now: datetime | None = None) -> bool:
+        if retention_days <= 0:
+            return True
+        if self.drained_at is None:
+            return False
+        current = now or datetime.now(timezone.utc)
+        return current >= self.drained_at + timedelta(days=retention_days)
 
 
 @dataclass
@@ -42,6 +51,7 @@ class CryptoPolicy:
     rules: dict[str, AlgorithmRule] = field(default_factory=dict)
     deprecated_kids: set[str] = field(default_factory=set)
     auto_enforce_sunset: bool = False
+    backup_retention_days: int = 0
 
     def __post_init__(self) -> None:
         if self.active_alg not in self.rules:
@@ -123,11 +133,38 @@ class CryptoPolicy:
             sunset_at=existing.sunset_at if existing else None,
         )
 
-    def revoke_safe(self, alg_id: str, remaining_count: int) -> None:
-        """Pre-flight guarded revoke: refuses to kill an algorithm if records still remain."""
+    def mark_drained(self, alg_id: str, drained_at: datetime | None = None) -> None:
+        """Record when live storage reached 0 records for `alg_id` (starts backup hold)."""
+        existing = self.rules.get(alg_id)
+        if existing is None:
+            return
+        self.rules[alg_id] = AlgorithmRule(
+            alg_id=alg_id,
+            status=existing.status,
+            sunset_at=existing.sunset_at,
+            drained_at=drained_at or datetime.now(timezone.utc),
+        )
+
+    def revoke_safe(
+        self,
+        alg_id: str,
+        remaining_count: int,
+        now: datetime | None = None,
+        force_ignore_backups: bool = False,
+    ) -> None:
+        """Pre-flight guarded revoke: checks live records AND backup retention hold."""
         if remaining_count > 0:
             raise CryptoPolicyError(
                 f"Refusing to revoke '{alg_id}': {remaining_count} records still depend on it"
+            )
+        rule = self.rules.get(alg_id)
+        if (
+            self.backup_retention_days > 0
+            and not force_ignore_backups
+            and (rule is None or not rule.backup_hold_elapsed(self.backup_retention_days, now))
+        ):
+            raise CryptoPolicyError(
+                f"Refusing to revoke '{alg_id}': backup retention hold ({self.backup_retention_days} days) has not elapsed"
             )
         self.revoke(alg_id)
 
@@ -143,11 +180,13 @@ class CryptoPolicy:
             "active_alg": self.active_alg,
             "active_kid": self.active_kid,
             "auto_enforce_sunset": self.auto_enforce_sunset,
+            "backup_retention_days": self.backup_retention_days,
             "deprecated_kids": sorted(self.deprecated_kids),
             "rules": {
                 alg_id: {
                     "status": rule.status.value,
                     "sunset_at": rule.sunset_at.isoformat() if rule.sunset_at else None,
+                    "drained_at": rule.drained_at.isoformat() if rule.drained_at else None,
                 }
                 for alg_id, rule in self.rules.items()
             },
@@ -161,10 +200,13 @@ class CryptoPolicy:
         for alg_id, item in data.get("rules", {}).items():
             sunset_raw = item.get("sunset_at")
             sunset_dt = datetime.fromisoformat(sunset_raw) if sunset_raw else None
+            drained_raw = item.get("drained_at")
+            drained_dt = datetime.fromisoformat(drained_raw) if drained_raw else None
             rules[alg_id] = AlgorithmRule(
                 alg_id=alg_id,
                 status=AlgorithmStatus(item["status"]),
                 sunset_at=sunset_dt,
+                drained_at=drained_dt,
             )
         return cls(
             active_alg=data["active_alg"],
@@ -172,4 +214,5 @@ class CryptoPolicy:
             rules=rules,
             deprecated_kids=set(data.get("deprecated_kids", [])),
             auto_enforce_sunset=bool(data.get("auto_enforce_sunset", False)),
+            backup_retention_days=int(data.get("backup_retention_days", 0)),
         )
