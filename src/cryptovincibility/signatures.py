@@ -89,6 +89,78 @@ class MLDSA65SignatureProvider(SignatureProvider):
 
 
 @dataclass(frozen=True, slots=True)
+class TimestampToken:
+    """Independent Trusted Timestamping Authority (TSA) attestation."""
+
+    digest_hex: str
+    issued_at: str
+    tsa_alg: str
+    tsa_signature: bytes
+
+    def canonical_payload(self) -> bytes:
+        return json.dumps(
+            {"digest_hex": self.digest_hex, "issued_at": self.issued_at},
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "digest_hex": self.digest_hex,
+            "issued_at": self.issued_at,
+            "tsa_alg": self.tsa_alg,
+            "tsa_signature": _b64e(self.tsa_signature),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> TimestampToken:
+        return cls(
+            digest_hex=str(data["digest_hex"]),
+            issued_at=str(data["issued_at"]),
+            tsa_alg=str(data["tsa_alg"]),
+            tsa_signature=_b64d(str(data["tsa_signature"])),
+        )
+
+
+class SignedTimestampAuthority:
+    """Independent Ed25519 TSA that prevents local wall-clock backdating."""
+
+    def __init__(self, private_key: ed25519.Ed25519PrivateKey | None = None) -> None:
+        self._priv = private_key or ed25519.Ed25519PrivateKey.generate()
+
+    @property
+    def public_key_bytes(self) -> bytes:
+        return self._priv.public_key().public_bytes_raw()
+
+    def stamp(self, digest_hex: str) -> TimestampToken:
+        issued_at = datetime.now(timezone.utc).isoformat()
+        token = TimestampToken(
+            digest_hex=digest_hex,
+            issued_at=issued_at,
+            tsa_alg="ed25519",
+            tsa_signature=b"",
+        )
+        sig = self._priv.sign(token.canonical_payload())
+        return TimestampToken(
+            digest_hex=digest_hex,
+            issued_at=issued_at,
+            tsa_alg="ed25519",
+            tsa_signature=sig,
+        )
+
+    @staticmethod
+    def verify_token(token: TimestampToken, expected_digest_hex: str, tsa_public_key: bytes) -> bool:
+        if token.digest_hex != expected_digest_hex:
+            return False
+        pub = ed25519.Ed25519PublicKey.from_public_bytes(tsa_public_key)
+        try:
+            pub.verify(token.tsa_signature, token.canonical_payload())
+            return True
+        except InvalidSignature:
+            return False
+
+
+@dataclass(frozen=True, slots=True)
 class SignatureEnvelope:
     """Self-describing signature container supporting timestamped countersignatures."""
 
@@ -99,6 +171,7 @@ class SignatureEnvelope:
     signature: bytes
     signed_at: str
     countersignatures: tuple[SignatureEnvelope, ...] = field(default_factory=tuple)
+    tsa_token: TimestampToken | None = None
 
     def countersign_binding(self) -> bytes:
         """Canonical byte string bound by a countersignature."""
@@ -115,7 +188,7 @@ class SignatureEnvelope:
         ).encode("utf-8")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "v": self.v,
             "alg": self.alg,
             "kid": self.kid,
@@ -124,6 +197,9 @@ class SignatureEnvelope:
             "signed_at": self.signed_at,
             "countersignatures": [cs.to_dict() for cs in self.countersignatures],
         }
+        if self.tsa_token is not None:
+            payload["tsa_token"] = self.tsa_token.to_dict()
+        return payload
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), separators=(",", ":"), sort_keys=True)
@@ -133,6 +209,7 @@ class SignatureEnvelope:
         for key in ("v", "alg", "kid", "payload_hash", "signature", "signed_at"):
             if key not in data:
                 raise EnvelopeError(f"Missing required signature field: {key}")
+        tsa_raw = data.get("tsa_token")
         return cls(
             v=int(data["v"]),
             alg=str(data["alg"]),
@@ -143,6 +220,7 @@ class SignatureEnvelope:
             countersignatures=tuple(
                 cls.from_dict(item) for item in data.get("countersignatures", [])
             ),
+            tsa_token=TimestampToken.from_dict(tsa_raw) if tsa_raw else None,
         )
 
     @classmethod
@@ -177,8 +255,13 @@ class SignatureKeyStore:
 class UpgradableSigner:
     """Signs payloads and upgrades legacy signatures via post-quantum countersigning."""
 
-    def __init__(self, keystore: SignatureKeyStore) -> None:
+    def __init__(
+        self,
+        keystore: SignatureKeyStore,
+        tsa: SignedTimestampAuthority | None = None,
+    ) -> None:
         self.keystore = keystore
+        self.tsa = tsa
         self._providers: dict[str, SignatureProvider] = {
             "ed25519": Ed25519SignatureProvider(),
             "ml-dsa-65": MLDSA65SignatureProvider(),
@@ -198,13 +281,16 @@ class UpgradableSigner:
         alg, priv = self.keystore.get_private(kid)
         provider = self._get_provider(alg)
         sig = provider.sign(priv, payload)
+        digest = _sha256_hex(payload)
+        tsa_token = self.tsa.stamp(digest) if self.tsa else None
         return SignatureEnvelope(
             v=1,
             alg=alg,
             kid=kid,
-            payload_hash=_sha256_hex(payload),
+            payload_hash=digest,
             signature=sig,
-            signed_at=datetime.now(timezone.utc).isoformat(),
+            signed_at=tsa_token.issued_at if tsa_token else datetime.now(timezone.utc).isoformat(),
+            tsa_token=tsa_token,
         )
 
     def countersign(
@@ -218,14 +304,17 @@ class UpgradableSigner:
         provider = self._get_provider(new_alg)
         binding = envelope.countersign_binding()
         cs_sig = provider.sign(new_priv, binding)
+        cs_digest = _sha256_hex(binding)
+        cs_tsa = self.tsa.stamp(cs_digest) if self.tsa else None
 
         cs_env = SignatureEnvelope(
             v=1,
             alg=new_alg,
             kid=new_kid,
-            payload_hash=_sha256_hex(binding),
+            payload_hash=cs_digest,
             signature=cs_sig,
-            signed_at=datetime.now(timezone.utc).isoformat(),
+            signed_at=cs_tsa.issued_at if cs_tsa else datetime.now(timezone.utc).isoformat(),
+            tsa_token=cs_tsa,
         )
         return SignatureEnvelope(
             v=envelope.v,
@@ -235,6 +324,7 @@ class UpgradableSigner:
             signature=envelope.signature,
             signed_at=envelope.signed_at,
             countersignatures=(*envelope.countersignatures, cs_env),
+            tsa_token=envelope.tsa_token,
         )
 
     def verify(
@@ -242,10 +332,17 @@ class UpgradableSigner:
         payload: bytes,
         envelope: SignatureEnvelope,
         policy: CryptoPolicy | None = None,
+        tsa_public_key: bytes | None = None,
     ) -> bool:
-        """Verify payload signature, honoring countersignatures when an older alg is revoked."""
+        """Verify payload signature, honoring countersignatures and optional TSA proofs."""
         if envelope.payload_hash != _sha256_hex(payload):
             return False
+
+        if tsa_public_key is not None:
+            if envelope.tsa_token is None or not SignedTimestampAuthority.verify_token(
+                envelope.tsa_token, envelope.payload_hash, tsa_public_key
+            ):
+                return False
 
         is_revoked = (
             policy is not None and policy.status_for(envelope.alg) == AlgorithmStatus.REVOKED
@@ -258,12 +355,18 @@ class UpgradableSigner:
 
         # Original algorithm is revoked: check if a non-revoked countersignature attests it.
         binding = envelope.countersign_binding()
+        binding_hash = _sha256_hex(binding)
         for cs in envelope.countersignatures:
             if policy is not None and policy.status_for(cs.alg) == AlgorithmStatus.REVOKED:
                 continue
+            if tsa_public_key is not None:
+                if cs.tsa_token is None or not SignedTimestampAuthority.verify_token(
+                    cs.tsa_token, binding_hash, tsa_public_key
+                ):
+                    continue
             cs_provider = self._get_provider(cs.alg)
             _, cs_pub = self.keystore.get_public(cs.kid)
-            if cs.payload_hash == _sha256_hex(binding) and cs_provider.verify(
+            if cs.payload_hash == binding_hash and cs_provider.verify(
                 cs_pub, cs.signature, binding
             ):
                 return True

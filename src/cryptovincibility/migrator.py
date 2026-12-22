@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import sqlite3
 from abc import ABC, abstractmethod
 from collections import Counter
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
 
 from .engine import CryptoEngine
 from .envelope import Envelope
@@ -99,14 +104,74 @@ class MigrationReport:
     skipped: int
     by_algorithm_before: dict[str, int]
     by_algorithm_after: dict[str, int]
+    dry_run: bool = False
+
+
+class AuditLogger:
+    """Append-only hash-chained JSONL audit log for cryptographic operations."""
+
+    def __init__(self, log_path: str | Path) -> None:
+        self.log_path = Path(log_path)
+        self._last_hash = self._read_tail_hash()
+
+    def _read_tail_hash(self) -> str:
+        if not self.log_path.exists():
+            return "0" * 64
+        lines = [ln for ln in self.log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if not lines:
+            return "0" * 64
+        return str(json.loads(lines[-1])["entry_hash"])
+
+    def record(self, event: str, details: dict[str, Any]) -> str:
+        body = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "event": event,
+            "details": details,
+            "prev_hash": self._last_hash,
+        }
+        canonical = json.dumps(body, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        entry_hash = hashlib.sha256(canonical).hexdigest()
+        entry = {**body, "entry_hash": entry_hash}
+        with self.log_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, separators=(",", ":"), sort_keys=True) + "\n")
+        self._last_hash = entry_hash
+        return entry_hash
+
+    def verify_chain(self) -> bool:
+        if not self.log_path.exists():
+            return True
+        expected_prev = "0" * 64
+        for line in self.log_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            entry = json.loads(line)
+            if entry["prev_hash"] != expected_prev:
+                return False
+            body = {
+                "timestamp": entry["timestamp"],
+                "event": entry["event"],
+                "details": entry["details"],
+                "prev_hash": entry["prev_hash"],
+            }
+            canonical = json.dumps(body, separators=(",", ":"), sort_keys=True).encode("utf-8")
+            if hashlib.sha256(canonical).hexdigest() != entry["entry_hash"]:
+                return False
+            expected_prev = entry["entry_hash"]
+        return True
 
 
 class BatchMigrator:
     """Scans stored envelopes and upgrades deprecated algorithms/keys in batches."""
 
-    def __init__(self, engine: CryptoEngine, store: StorageAdapter) -> None:
+    def __init__(
+        self,
+        engine: CryptoEngine,
+        store: StorageAdapter,
+        audit_log: AuditLogger | None = None,
+    ) -> None:
         self.engine = engine
         self.store = store
+        self.audit_log = audit_log
 
     def inventory(self) -> dict[str, int]:
         """Count stored records grouped by algorithm ID."""
@@ -115,7 +180,9 @@ class BatchMigrator:
             counts[rec.envelope.alg] += 1
         return dict(counts)
 
-    def migrate_all(self, force_all_non_active: bool = False) -> MigrationReport:
+    def migrate_all(
+        self, force_all_non_active: bool = False, dry_run: bool = False
+    ) -> MigrationReport:
         """Upgrade all deprecated (or all non-active) records to the active suite."""
         records = self.store.iter_records()
         before_counts: Counter[str] = Counter()
@@ -133,20 +200,34 @@ class BatchMigrator:
                 should_upgrade = True
 
             if should_upgrade:
-                new_env = self.engine.rewrap(rec.envelope, aad=rec.aad)
-                self.store.save_record(
-                    StoredRecord(record_id=rec.record_id, envelope=new_env, aad=rec.aad)
-                )
-                after_counts[new_env.alg] += 1
+                if not dry_run:
+                    new_env = self.engine.rewrap(rec.envelope, aad=rec.aad)
+                    self.store.save_record(
+                        StoredRecord(record_id=rec.record_id, envelope=new_env, aad=rec.aad)
+                    )
+                after_counts[self.engine.policy.active_alg] += 1
                 upgraded += 1
             else:
                 after_counts[rec.envelope.alg] += 1
                 skipped += 1
 
-        return MigrationReport(
+        report = MigrationReport(
             total_scanned=len(records),
             upgraded=upgraded,
             skipped=skipped,
             by_algorithm_before=dict(before_counts),
             by_algorithm_after=dict(after_counts),
+            dry_run=dry_run,
         )
+        if self.audit_log is not None:
+            self.audit_log.record(
+                "batch_migration",
+                {
+                    "dry_run": dry_run,
+                    "total_scanned": report.total_scanned,
+                    "upgraded": report.upgraded,
+                    "skipped": report.skipped,
+                    "active_alg": self.engine.policy.active_alg,
+                },
+            )
+        return report

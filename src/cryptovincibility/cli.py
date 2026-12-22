@@ -205,6 +205,7 @@ def _cmd_dashboard(args: argparse.Namespace) -> int:
         port=args.port,
     )
     print(f"cryptovincibility dashboard running at http://{args.host}:{args.port}")
+    print(f"Session CSRF token: {getattr(server, 'session_token', '')}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -42,9 +42,16 @@ def test_control_plane_saas_lifecycle_and_offline_fallback(tmp_path: Path) -> No
     app = create_control_plane_app(db_path=str(tmp_path / "control_plane.db"))
     tc = TestClient(app)
 
-    # 1. Create tenant
+    # 1. Create tenant requires admin bearer token
+    unauth = tc.post(
+        "/v1/tenants",
+        json={"tenant_id": "acme-corp", "env": "prod", "active_alg": "aes-128-gcm", "active_kid": "kek-1"},
+    )
+    assert unauth.status_code == 401
+
     resp = tc.post(
         "/v1/tenants",
+        headers={"Authorization": f"Bearer {app.state.admin_token}"},
         json={"tenant_id": "acme-corp", "env": "prod", "active_alg": "aes-128-gcm", "active_kid": "kek-1"},
     )
     assert resp.status_code == 201

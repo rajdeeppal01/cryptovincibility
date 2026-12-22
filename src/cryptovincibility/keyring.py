@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
+import stat
 from dataclasses import dataclass
+from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric import mlkem, x25519
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .exceptions import KeyNotFoundError
 
@@ -83,3 +87,50 @@ class KeyRing:
             rec = KeyRecord.from_dict(item)
             ring._keys[rec.kid] = rec
         return ring
+
+    def to_encrypted_json(self, passphrase: str) -> str:
+        """Encrypt the keyring at rest using scrypt + AES-256-GCM."""
+        salt = os.urandom(16)
+        nonce = os.urandom(12)
+        key = hashlib.scrypt(passphrase.encode("utf-8"), salt=salt, n=2**14, r=8, p=1, dklen=32)
+        ct = AESGCM(key).encrypt(nonce, self.to_json().encode("utf-8"), b"cryptovincibility-keyring-v1")
+        return json.dumps(
+            {
+                "v": 1,
+                "kdf": "scrypt",
+                "salt": base64.urlsafe_b64encode(salt).decode("ascii"),
+                "nonce": base64.urlsafe_b64encode(nonce).decode("ascii"),
+                "ct": base64.urlsafe_b64encode(ct).decode("ascii"),
+            },
+            indent=2,
+        )
+
+    @classmethod
+    def from_encrypted_json(cls, raw: str, passphrase: str) -> KeyRing:
+        data = json.loads(raw)
+        salt = base64.urlsafe_b64decode(data["salt"].encode("ascii"))
+        nonce = base64.urlsafe_b64decode(data["nonce"].encode("ascii"))
+        ct = base64.urlsafe_b64decode(data["ct"].encode("ascii"))
+        key = hashlib.scrypt(passphrase.encode("utf-8"), salt=salt, n=2**14, r=8, p=1, dklen=32)
+        plaintext = AESGCM(key).decrypt(nonce, ct, b"cryptovincibility-keyring-v1")
+        return cls.from_json(plaintext.decode("utf-8"))
+
+    def save_file(self, path: str | Path, passphrase: str | None = None) -> None:
+        """Persist keyring to disk with restrictive 0600 permissions."""
+        target = Path(path)
+        content = self.to_encrypted_json(passphrase) if passphrase else self.to_json()
+        target.write_text(content + "\n", encoding="utf-8")
+        try:
+            os.chmod(target, stat.S_IRUSR | stat.S_IWUSR)
+        except OSError:
+            pass
+
+    @classmethod
+    def load_file(cls, path: str | Path, passphrase: str | None = None) -> KeyRing:
+        raw = Path(path).read_text(encoding="utf-8")
+        if passphrase is not None:
+            return cls.from_encrypted_json(raw, passphrase)
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict) and parsed.get("kdf") == "scrypt":
+            raise ValueError("Keyring file is encrypted; provide `passphrase` to load it")
+        return cls.from_json(raw)

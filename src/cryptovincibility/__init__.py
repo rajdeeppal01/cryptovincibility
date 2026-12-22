@@ -13,7 +13,14 @@ from .exceptions import (
 )
 from .keyring import KeyRecord, KeyRing
 from .kms import AWSKMSAdapter, CompositeKeyBackend, KeyBackend, KMSBackend, LocalKeyRingBackend
-from .migrator import BatchMigrator, InMemoryStore, MigrationReport, SQLiteStore, StoredRecord
+from .migrator import (
+    AuditLogger,
+    BatchMigrator,
+    InMemoryStore,
+    MigrationReport,
+    SQLiteStore,
+    StoredRecord,
+)
 from .passwords import UpgradablePasswordHasher
 from .policy import AlgorithmRule, AlgorithmStatus, CryptoPolicy
 from .providers import AEADProvider, AlgorithmRegistry, KeyWrapProvider
@@ -23,6 +30,8 @@ from .signatures import (
     SignatureEnvelope,
     SignatureKeyStore,
     SignatureProvider,
+    SignedTimestampAuthority,
+    TimestampToken,
     UpgradableSigner,
 )
 
@@ -31,6 +40,7 @@ __all__ = [
     "AlgorithmRegistry",
     "AlgorithmRule",
     "AlgorithmStatus",
+    "AuditLogger",
     "AWSKMSAdapter",
     "BatchMigrator",
     "CompositeKeyBackend",
@@ -57,8 +67,10 @@ __all__ = [
     "SignatureEnvelope",
     "SignatureKeyStore",
     "SignatureProvider",
+    "SignedTimestampAuthority",
     "SQLiteStore",
     "StoredRecord",
+    "TimestampToken",
     "UnknownAlgorithmError",
     "UpgradablePasswordHasher",
     "UpgradableSigner",

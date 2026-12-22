@@ -40,6 +40,7 @@ class CryptoPolicy:
     active_kid: str
     rules: dict[str, AlgorithmRule] = field(default_factory=dict)
     deprecated_kids: set[str] = field(default_factory=set)
+    auto_enforce_sunset: bool = False
 
     def __post_init__(self) -> None:
         if self.active_alg not in self.rules:
@@ -59,9 +60,11 @@ class CryptoPolicy:
                 f"Active key ID '{self.active_kid}' cannot be in deprecated_kids"
             )
 
-    def status_for(self, alg_id: str) -> AlgorithmStatus:
+    def status_for(self, alg_id: str, now: datetime | None = None) -> AlgorithmStatus:
         rule = self.rules.get(alg_id)
         if rule is None:
+            return AlgorithmStatus.REVOKED
+        if self.auto_enforce_sunset and rule.status != AlgorithmStatus.ACTIVE and rule.is_past_sunset(now):
             return AlgorithmStatus.REVOKED
         return rule.status
 
@@ -119,6 +122,7 @@ class CryptoPolicy:
         payload = {
             "active_alg": self.active_alg,
             "active_kid": self.active_kid,
+            "auto_enforce_sunset": self.auto_enforce_sunset,
             "deprecated_kids": sorted(self.deprecated_kids),
             "rules": {
                 alg_id: {
@@ -147,4 +151,5 @@ class CryptoPolicy:
             active_kid=data["active_kid"],
             rules=rules,
             deprecated_kids=set(data.get("deprecated_kids", [])),
+            auto_enforce_sunset=bool(data.get("auto_enforce_sunset", False)),
         )

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
+import hmac
 import json
+import secrets
 import threading
 from collections import Counter
 from datetime import datetime, timezone
@@ -228,8 +230,12 @@ _DASHBOARD_HTML = """<!doctype html>
   </div>
 
   <script>
+    const SESSION_TOKEN = "__SESSION_TOKEN__";
+
     async function api(path, method = "GET", body = null) {
-      const opts = { method, headers: { "Content-Type": "application/json" } };
+      const headers = { "Content-Type": "application/json" };
+      if (method !== "GET") headers["X-Session-Token"] = SESSION_TOKEN;
+      const opts = { method, headers };
       if (body !== null) opts.body = JSON.stringify(body);
       const res = await fetch(path, opts);
       const data = await res.json();
@@ -525,13 +531,29 @@ def create_dashboard_server(
     db_path: str = "vault.db",
     host: str = "127.0.0.1",
     port: int = 8765,
+    session_token: str | None = None,
 ) -> ThreadingHTTPServer:
-    """Create a configured ThreadingHTTPServer for the local dashboard."""
+    """Create a configured ThreadingHTTPServer with CSRF & Host/Origin checks."""
     controller = DashboardController(policy_path, keyring_path, db_path)
+    resolved_token = session_token or secrets.token_urlsafe(24)
+    rendered_html = _DASHBOARD_HTML.replace("__SESSION_TOKEN__", resolved_token)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
+
+        def _is_valid_host_and_origin(self) -> bool:
+            host_hdr = (self.headers.get("Host") or "").split(":")[0]
+            if host_hdr and host_hdr not in ("127.0.0.1", "localhost"):
+                return False
+            origin = self.headers.get("Origin")
+            if origin and not (
+                origin.startswith("http://127.0.0.1:")
+                or origin.startswith("http://localhost:")
+                or origin in ("http://127.0.0.1", "http://localhost")
+            ):
+                return False
+            return True
 
         def _send_json(self, status: int, payload: dict[str, Any]) -> None:
             body = json.dumps(payload).encode("utf-8")
@@ -547,8 +569,11 @@ def create_dashboard_server(
             return json.loads(raw.decode("utf-8"))
 
         def do_GET(self) -> None:  # noqa: N802
+            if not self._is_valid_host_and_origin():
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Invalid Host or Origin"})
+                return
             if self.path == "/":
-                body = _DASHBOARD_HTML.encode("utf-8")
+                body = rendered_html.encode("utf-8")
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
@@ -560,6 +585,13 @@ def create_dashboard_server(
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
         def do_POST(self) -> None:  # noqa: N802
+            if not self._is_valid_host_and_origin():
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Invalid Host or Origin"})
+                return
+            token = self.headers.get("X-Session-Token") or ""
+            if not hmac.compare_digest(token, resolved_token):
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Missing or invalid X-Session-Token"})
+                return
             try:
                 data = self._read_json()
                 if self.path == "/api/seed":
@@ -584,4 +616,6 @@ def create_dashboard_server(
             except (CryptovincibilityError, KeyError, ValueError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
 
-    return ThreadingHTTPServer((host, port), Handler)
+    server = ThreadingHTTPServer((host, port), Handler)
+    server.session_token = resolved_token  # type: ignore[attr-defined]
+    return server
