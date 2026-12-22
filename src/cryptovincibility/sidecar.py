@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import base64
+import binascii
+import hmac
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, status
+from cryptography.exceptions import InvalidTag
+from fastapi import Depends, FastAPI, Header, HTTPException, status
 from pydantic import BaseModel
 
 from .blind_index import BlindIndex
@@ -42,9 +45,23 @@ class BlindIndexRequest(BaseModel):
 def create_sidecar_app(
     engine: CryptoEngine,
     blind_index: BlindIndex | None = None,
+    auth_token: str | None = None,
 ) -> FastAPI:
     """Create a localhost/VPC HTTP sidecar exposing CryptoEngine to any language."""
     app = FastAPI(title="cryptovincibility Polyglot Sidecar", version="0.1.0")
+
+    def require_auth(authorization: str | None = Header(default=None)) -> None:
+        if auth_token is None:
+            return
+        if not authorization or not authorization.startswith("Bearer "):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing bearer token"
+            )
+        token = authorization.removeprefix("Bearer ").strip()
+        if not hmac.compare_digest(token, auth_token):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN, detail="Invalid bearer token"
+            )
 
     @app.get("/v1/health")
     def health() -> dict[str, Any]:
@@ -55,9 +72,12 @@ def create_sidecar_app(
         }
 
     @app.post("/v1/encrypt")
-    def encrypt(req: EncryptRequest) -> dict[str, Any]:
-        pt = _b64d(req.plaintext_b64)
-        aad = _b64d(req.aad_b64) if req.aad_b64 else b""
+    def encrypt(req: EncryptRequest, _auth: None = Depends(require_auth)) -> dict[str, Any]:
+        try:
+            pt = _b64d(req.plaintext_b64)
+            aad = _b64d(req.aad_b64) if req.aad_b64 else b""
+        except (binascii.Error, ValueError) as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid base64 payload") from exc
         env = engine.encrypt(pt, aad=aad)
         if req.compact:
             return {"envelope_compact_b64": _b64e(env.to_compact_bytes()), "alg": env.alg, "kid": env.kid}
@@ -74,17 +94,22 @@ def create_sidecar_app(
         )
 
     @app.post("/v1/decrypt")
-    def decrypt(req: DecryptRequest) -> dict[str, str]:
+    def decrypt(req: DecryptRequest, _auth: None = Depends(require_auth)) -> dict[str, str]:
         try:
             env = _parse_envelope(req)
             aad = _b64d(req.aad_b64) if req.aad_b64 else b""
             pt = engine.decrypt(env, aad=aad)
             return {"plaintext_b64": _b64e(pt)}
-        except CryptovincibilityError as exc:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except (CryptovincibilityError, InvalidTag, binascii.Error, ValueError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Decryption or envelope validation failed",
+            ) from exc
 
     @app.post("/v1/decrypt-and-upgrade")
-    def decrypt_and_upgrade(req: DecryptRequest) -> dict[str, Any]:
+    def decrypt_and_upgrade(
+        req: DecryptRequest, _auth: None = Depends(require_auth)
+    ) -> dict[str, Any]:
         try:
             env = _parse_envelope(req)
             aad = _b64d(req.aad_b64) if req.aad_b64 else b""
@@ -94,11 +119,16 @@ def create_sidecar_app(
                 "upgraded": upgraded is not None,
                 "upgraded_envelope_json": upgraded.to_json() if upgraded else None,
             }
-        except CryptovincibilityError as exc:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except (CryptovincibilityError, InvalidTag, binascii.Error, ValueError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Decryption or envelope validation failed",
+            ) from exc
 
     @app.post("/v1/blind-index")
-    def compute_blind_index(req: BlindIndexRequest) -> dict[str, Any]:
+    def compute_blind_index(
+        req: BlindIndexRequest, _auth: None = Depends(require_auth)
+    ) -> dict[str, Any]:
         if blind_index is None:
             raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail="BlindIndex not configured")
         return {

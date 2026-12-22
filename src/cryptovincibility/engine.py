@@ -60,6 +60,8 @@ class CryptoEngine:
         else:
             raise ValueError("CryptoEngine requires either `keyring` or `backend`")
         self.keyring = keyring
+        if dek_cache_max_uses < 1 or dek_cache_max_uses > 1_048_576:
+            raise ValueError("dek_cache_max_uses must be between 1 and 1,048,576")
         self.dek_cache_ttl_seconds = dek_cache_ttl_seconds
         self.dek_cache_max_uses = dek_cache_max_uses
         self._cached_dek: _CachedDEK | None = None

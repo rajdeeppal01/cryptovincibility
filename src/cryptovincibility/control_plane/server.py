@@ -17,6 +17,7 @@ from pydantic import BaseModel
 
 from ..exceptions import CryptoPolicyError
 from ..policy import CryptoPolicy
+from ..providers import AlgorithmRegistry
 from .signing import _b64e, sign_policy_bundle
 
 
@@ -219,6 +220,12 @@ def create_control_plane_app(
     def create_tenant(
         req: CreateTenantRequest, _admin: None = Depends(require_admin)
     ) -> dict[str, str]:
+        allowed_algs = AlgorithmRegistry.default().aead_algorithms
+        if req.active_alg not in allowed_algs:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Unknown algorithm '{req.active_alg}'. Allowed: {allowed_algs}",
+            )
         try:
             api_key = store.create_tenant(
                 tenant_id=req.tenant_id,
@@ -243,6 +250,12 @@ def create_control_plane_app(
     def promote_policy(
         env: str, req: PromotePolicyRequest, tenant_id: str = Depends(require_tenant)
     ) -> dict[str, Any]:
+        allowed_algs = AlgorithmRegistry.default().aead_algorithms
+        if req.alg not in allowed_algs:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Unknown algorithm '{req.alg}'. Allowed: {allowed_algs}",
+            )
         try:
             updated = store.mutate_policy_atomic(
                 tenant_id,

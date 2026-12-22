@@ -275,52 +275,85 @@ _DASHBOARD_HTML = """<!doctype html>
       document.getElementById("step-4").classList.toggle("done", hasRevoked && allOnActive);
 
       const bars = document.getElementById("inventory-bars");
-      bars.innerHTML = "";
+      bars.textContent = "";
       const entries = Object.entries(state.inventory_by_alg);
       if (entries.length === 0) {
-        bars.innerHTML = '<span style="color: var(--muted)">No records in store yet. Click "+ Seed 5 Records".</span>';
+        const empty = document.createElement("span");
+        empty.style.color = "var(--muted)";
+        empty.textContent = 'No records in store yet. Click "+ Seed 5 Records".';
+        bars.appendChild(empty);
       } else {
         for (const [alg, count] of entries) {
           const pct = state.total_records ? Math.round((count / state.total_records) * 100) : 0;
-          bars.innerHTML += `
-            <div style="margin-bottom: 0.75rem;">
-              <div style="display:flex; justify-content:space-between; font-size:0.9rem;">
-                <span>${alg}</span><span>${count} (${pct}%)</span>
-              </div>
-              <div class="bar-wrap"><div class="bar-fill" style="width:${pct}%"></div></div>
-            </div>`;
+          const wrap = document.createElement("div");
+          wrap.style.marginBottom = "0.75rem";
+          const row = document.createElement("div");
+          row.style.cssText = "display:flex; justify-content:space-between; font-size:0.9rem;";
+          const sAlg = document.createElement("span");
+          sAlg.textContent = alg;
+          const sCnt = document.createElement("span");
+          sCnt.textContent = `${count} (${pct}%)`;
+          row.append(sAlg, sCnt);
+          const barWrap = document.createElement("div");
+          barWrap.className = "bar-wrap";
+          const barFill = document.createElement("div");
+          barFill.className = "bar-fill";
+          barFill.style.width = `${pct}%`;
+          barWrap.appendChild(barFill);
+          wrap.append(row, barWrap);
+          bars.appendChild(wrap);
         }
       }
 
       const rows = document.getElementById("policy-rows");
-      rows.innerHTML = "";
+      rows.textContent = "";
       for (const alg of state.available_aead) {
         const rule = state.policy.rules[alg];
         const status = rule ? rule.status : "allowed";
         const canRevoke = status !== "active" && status !== "revoked";
-        rows.innerHTML += `
-          <tr>
-            <td>${alg}</td>
-            <td><span class="badge badge-${status}">${status}</span></td>
-            <td>${canRevoke ? `<button class="danger" onclick="revokeAlg('${alg}')">Revoke</button>` : "—"}</td>
-          </tr>`;
+        const tr = document.createElement("tr");
+        const tdAlg = document.createElement("td");
+        tdAlg.textContent = alg;
+        const tdStatus = document.createElement("td");
+        const badge = document.createElement("span");
+        badge.className = `badge badge-${status}`;
+        badge.textContent = status;
+        tdStatus.appendChild(badge);
+        const tdAct = document.createElement("td");
+        if (canRevoke) {
+          const btn = document.createElement("button");
+          btn.className = "danger";
+          btn.textContent = "Revoke";
+          btn.onclick = () => revokeAlg(alg);
+          tdAct.appendChild(btn);
+        } else {
+          tdAct.textContent = "—";
+        }
+        tr.append(tdAlg, tdStatus, tdAct);
+        rows.appendChild(tr);
       }
 
       const recRows = document.getElementById("record-rows");
-      recRows.innerHTML = "";
+      recRows.textContent = "";
       if (!state.records || state.records.length === 0) {
-        recRows.innerHTML = '<tr><td colspan="6" style="color: var(--muted);">No envelopes in vault.db yet.</td></tr>';
+        const tr = document.createElement("tr");
+        const td = document.createElement("td");
+        td.colSpan = 6;
+        td.style.color = "var(--muted)";
+        td.textContent = "No envelopes in vault.db yet.";
+        tr.appendChild(td);
+        recRows.appendChild(tr);
       } else {
         for (const r of state.records) {
-          recRows.innerHTML += `
-            <tr style="font-family: ui-monospace, monospace; font-size:0.84rem;">
-              <td>${r.id}</td>
-              <td>${r.alg}</td>
-              <td>${r.kid}</td>
-              <td>${r.kek_alg}</td>
-              <td>${r.wrapped_dek_bytes} B</td>
-              <td style="color: var(--muted);">${r.ct_preview}</td>
-            </tr>`;
+          const tr = document.createElement("tr");
+          tr.style.cssText = "font-family: ui-monospace, monospace; font-size:0.84rem;";
+          for (const val of [r.id, r.alg, r.kid, r.kek_alg, `${r.wrapped_dek_bytes} B`, r.ct_preview]) {
+            const td = document.createElement("td");
+            td.textContent = String(val);
+            if (val === r.ct_preview) td.style.color = "var(--muted)";
+            tr.appendChild(td);
+          }
+          recRows.appendChild(tr);
         }
       }
     }
@@ -444,6 +477,8 @@ class DashboardController:
             }
 
     def seed(self, count: int = 5) -> dict[str, Any]:
+        if count < 1 or count > 100:
+            raise ValueError("Seed count must be between 1 and 100")
         with self._lock:
             policy, keyring = self._load()
             engine = CryptoEngine(policy=policy, keyring=keyring, registry=self.registry)
@@ -564,7 +599,10 @@ def create_dashboard_server(
             self.wfile.write(body)
 
         def _read_json(self) -> dict[str, Any]:
-            length = int(self.headers.get("Content-Length", "0"))
+            raw_len = self.headers.get("Content-Length", "0")
+            length = int(raw_len)
+            if length < 0 or length > 65_536:
+                raise ValueError("Request body too large or invalid Content-Length")
             raw = self.rfile.read(length) if length > 0 else b"{}"
             return json.loads(raw.decode("utf-8"))
 
