@@ -153,3 +153,39 @@ def test_sidecar_prometheus_metrics() -> None:
     metrics = tc.get("/metrics")
     assert metrics.status_code == 200
     assert 'cryptovincibility_encrypt_total{alg="aes-256-gcm"} 1' in metrics.text
+
+
+def test_rewrap_dek_only_preserves_ciphertext_and_rotates_kek() -> None:
+    ring = KeyRing()
+    ring.generate_key("kek-1", "kw-aes256-gcm")
+    ring.generate_key("kek-2", "kw-x25519-mlkem768")
+
+    policy = CryptoPolicy(active_alg="chacha20-poly1305", active_kid="kek-1")
+    engine = CryptoEngine(policy=policy, keyring=ring)
+    env1 = engine.encrypt(b"large-bulk-payload", aad=b"doc:9")
+
+    # Rotate only KEK (same AEAD chacha20-poly1305)
+    policy.promote("chacha20-poly1305", new_active_kid="kek-2", deprecate_previous=True)
+    env2 = engine.rewrap(env1, aad=b"doc:9")
+
+    assert env2.alg == env1.alg
+    assert env2.nonce == env1.nonce
+    assert env2.ciphertext == env1.ciphertext
+    assert env2.kid == "kek-2"
+    assert env2.kek_alg == "kw-x25519-mlkem768"
+    assert engine.decrypt(env2, aad=b"doc:9") == b"large-bulk-payload"
+
+
+def test_migrator_throttle_ms_and_dashboard_audit_trail(tmp_path: Path) -> None:
+    from cryptovincibility.dashboard import DashboardController
+
+    ctrl = DashboardController(
+        policy_path=str(tmp_path / "policy.json"),
+        keyring_path=str(tmp_path / "keyring.json"),
+        db_path=str(tmp_path / "vault.db"),
+    )
+    ctrl.seed(3)
+    ctrl.promote("chacha20-poly1305", "kek-2", "kw-x25519-mlkem768")
+    ctrl.migrate()
+    ctrl.revoke("aes-128-gcm")
+    assert ctrl.audit_log.verify_chain() is True

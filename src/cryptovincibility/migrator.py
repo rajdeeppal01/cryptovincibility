@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import time
 from abc import ABC, abstractmethod
 from collections import Counter
 from collections.abc import Iterator
@@ -312,6 +313,7 @@ class BatchMigrator:
         dry_run: bool = False,
         batch_size: int = 500,
         checkpoint_path: str | Path | None = None,
+        throttle_ms: int = 0,
     ) -> MigrationReport:
         """Stream records in cursor-paginated batches with optional resumable checkpoints."""
         ckpt_file = Path(checkpoint_path) if checkpoint_path else None
@@ -356,6 +358,8 @@ class BatchMigrator:
                     json.dumps({"last_record_id": batch[-1].record_id}),
                     encoding="utf-8",
                 )
+            if throttle_ms > 0 and not dry_run:
+                time.sleep(throttle_ms / 1000.0)
 
         report = MigrationReport(
             total_scanned=total_scanned,

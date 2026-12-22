@@ -151,8 +151,39 @@ class CryptoEngine:
             return plaintext, upgraded
         return plaintext, None
 
+    def rewrap_dek_only(self, envelope: Envelope, aad: bytes = b"") -> Envelope:
+        """Rotate KEK/key_id by re-wrapping only the DEK without decrypting ciphertext."""
+        status = self.policy.status_for(envelope.alg)
+        if status == AlgorithmStatus.REVOKED:
+            self.metrics.revoked_blocks[envelope.alg] += 1
+            raise RevokedAlgorithmError(
+                f"Algorithm '{envelope.alg}' is revoked by policy and cannot be re-wrapped"
+            )
+        dek = self.backend.unwrap_dek(
+            envelope.kid, envelope.kek_alg, envelope.wrapped_dek, aad=aad
+        )
+        new_kek_alg, new_wrapped_dek = self.backend.wrap_dek(
+            self.policy.active_kid, dek, aad=aad
+        )
+        self.metrics.upgrade_counts[envelope.alg] += 1
+        return Envelope(
+            v=envelope.v,
+            alg=envelope.alg,
+            kid=self.policy.active_kid,
+            kek_alg=new_kek_alg,
+            wrapped_dek=new_wrapped_dek,
+            nonce=envelope.nonce,
+            ciphertext=envelope.ciphertext,
+            aad_hash=envelope.aad_hash,
+        )
+
     def rewrap(self, envelope: Envelope, aad: bytes = b"") -> Envelope:
-        """Explicitly upgrade any allowed envelope to the active algorithm and key ID."""
+        """Upgrade any allowed envelope to the active algorithm and key ID.
+
+        Uses the fast DEK-only re-wrap path when only `kid` changed (same AEAD).
+        """
+        if envelope.alg == self.policy.active_alg:
+            return self.rewrap_dek_only(envelope, aad=aad)
         plaintext = self.decrypt(envelope, aad=aad)
         upgraded = self.encrypt(plaintext, aad=aad)
         self.metrics.upgrade_counts[envelope.alg] += 1

@@ -17,7 +17,7 @@ from typing import Any
 from .engine import CryptoEngine
 from .exceptions import CryptovincibilityError
 from .keyring import KeyRing
-from .migrator import BatchMigrator, SQLiteStore, StoredRecord
+from .migrator import AuditLogger, BatchMigrator, SQLiteStore, StoredRecord
 from .policy import CryptoPolicy
 from .providers import AlgorithmRegistry
 
@@ -478,6 +478,7 @@ class DashboardController:
         self.db_path = db_path
         self._lock = threading.Lock()
         self.registry = AlgorithmRegistry.default()
+        self.audit_log = AuditLogger(self.policy_path.with_suffix(".audit.jsonl"))
         self._ensure_initialized()
 
     def _ensure_initialized(self) -> None:
@@ -579,6 +580,9 @@ class DashboardController:
                 keyring.generate_key(kid, kek_alg=kek_alg)
             policy.promote(new_active_alg=alg, new_active_kid=kid, deprecate_previous=True)
             self._save(policy, keyring)
+            self.audit_log.record(
+                "policy_promote", {"active_alg": policy.active_alg, "active_kid": policy.active_kid}
+            )
             return {"active_alg": policy.active_alg, "active_kid": policy.active_kid}
 
     def migrate(self) -> dict[str, Any]:
@@ -587,7 +591,9 @@ class DashboardController:
             engine = CryptoEngine(policy=policy, keyring=keyring, registry=self.registry)
             store = SQLiteStore(self.db_path)
             try:
-                report = BatchMigrator(engine=engine, store=store).migrate_all()
+                report = BatchMigrator(
+                    engine=engine, store=store, audit_log=self.audit_log
+                ).migrate_all()
             finally:
                 store.close()
             return {
@@ -603,6 +609,7 @@ class DashboardController:
             policy, keyring = self._load()
             policy.revoke(alg)
             self._save(policy, keyring)
+            self.audit_log.record("policy_revoke", {"revoked_alg": alg})
             return {"revoked": alg}
 
     def verify_all(self) -> dict[str, Any]:
