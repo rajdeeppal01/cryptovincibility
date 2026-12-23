@@ -361,6 +361,27 @@ class BatchMigrator:
         if self.audit_log is not None:
             self.audit_log.record("safe_revoke", {"alg_id": alg_id, "remaining": remaining})
 
+    def _rewrap_with_retry(
+        self,
+        envelope: Envelope,
+        aad: bytes,
+        force_reencrypt: bool,
+        max_retries: int,
+        retry_backoff_ms: int,
+    ) -> Envelope:
+        attempt = 0
+        while True:
+            try:
+                return self.engine.rewrap(
+                    envelope, aad=aad, force_reencrypt=force_reencrypt
+                )
+            except (OSError, ConnectionError, TimeoutError, RuntimeError):
+                if attempt >= max_retries:
+                    raise
+                if retry_backoff_ms > 0:
+                    time.sleep((retry_backoff_ms * (2**attempt)) / 1000.0)
+                attempt += 1
+
     def migrate_all(
         self,
         force_all_non_active: bool = False,
@@ -368,6 +389,9 @@ class BatchMigrator:
         batch_size: int = 500,
         checkpoint_path: str | Path | None = None,
         throttle_ms: int = 0,
+        force_reencrypt: bool = False,
+        max_retries: int = 3,
+        retry_backoff_ms: int = 100,
     ) -> MigrationReport:
         """Stream records in cursor-paginated batches with optional resumable checkpoints."""
         ckpt_file = Path(checkpoint_path) if checkpoint_path else None
@@ -398,7 +422,13 @@ class BatchMigrator:
 
                 if should_upgrade:
                     if not dry_run:
-                        new_env = self.engine.rewrap(rec.envelope, aad=rec.aad)
+                        new_env = self._rewrap_with_retry(
+                            rec.envelope,
+                            aad=rec.aad,
+                            force_reencrypt=force_reencrypt,
+                            max_retries=max_retries,
+                            retry_backoff_ms=retry_backoff_ms,
+                        )
                         updated = self.store.save_if_unchanged(
                             StoredRecord(record_id=rec.record_id, envelope=new_env, aad=rec.aad),
                             expected_old_envelope=rec.envelope,

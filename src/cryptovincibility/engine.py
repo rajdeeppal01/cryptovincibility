@@ -177,12 +177,15 @@ class CryptoEngine:
             aad_hash=envelope.aad_hash,
         )
 
-    def rewrap(self, envelope: Envelope, aad: bytes = b"") -> Envelope:
+    def rewrap(
+        self, envelope: Envelope, aad: bytes = b"", force_reencrypt: bool = False
+    ) -> Envelope:
         """Upgrade any allowed envelope to the active algorithm and key ID.
 
-        Uses the fast DEK-only re-wrap path when only `kid` changed (same AEAD).
+        Uses the fast DEK-only re-wrap path when only `kid` changed (same AEAD),
+        unless `force_reencrypt=True` (e.g. after a DEK exposure incident).
         """
-        if envelope.alg == self.policy.active_alg:
+        if envelope.alg == self.policy.active_alg and not force_reencrypt:
             return self.rewrap_dek_only(envelope, aad=aad)
         plaintext = self.decrypt(envelope, aad=aad)
         upgraded = self.encrypt(plaintext, aad=aad)

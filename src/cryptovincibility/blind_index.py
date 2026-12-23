@@ -49,3 +49,14 @@ class BlindIndex:
             self.compute(value, kid=kid, case_insensitive=case_insensitive, length_bytes=length_bytes)
             for kid in self._keys
         ]
+
+    def compute_dual(
+        self, value: str, case_insensitive: bool = True, length_bytes: int = 16
+    ) -> dict[str, str]:
+        """Return `{kid: token}` across all keys for dual-writing during index rotation."""
+        return {
+            kid: self.compute(
+                value, kid=kid, case_insensitive=case_insensitive, length_bytes=length_bytes
+            )
+            for kid in self._keys
+        }

@@ -247,3 +247,54 @@ def test_backup_retention_hold_blocks_premature_revoke() -> None:
 
     # 31 days later, safe_revoke succeeds
     migrator.safe_revoke("aes-128-gcm", now=t0 + timedelta(days=31))
+
+
+def test_force_reencrypt_rotates_dek_and_ciphertext_on_incident() -> None:
+    ring = KeyRing()
+    ring.generate_key("kek-1", "kw-aes256-gcm")
+    ring.generate_key("kek-2", "kw-aes256-gcm")
+    policy = CryptoPolicy(active_alg="chacha20-poly1305", active_kid="kek-1")
+    engine = CryptoEngine(policy=policy, keyring=ring)
+
+    env1 = engine.encrypt(b"exposed-dek-payload", aad=b"inc:1")
+    policy.promote("chacha20-poly1305", new_active_kid="kek-2", deprecate_previous=True)
+
+    env2 = engine.rewrap(env1, aad=b"inc:1", force_reencrypt=True)
+    assert env2.kid == "kek-2"
+    assert env2.nonce != env1.nonce
+    assert env2.ciphertext != env1.ciphertext
+    assert engine.decrypt(env2, aad=b"inc:1") == b"exposed-dek-payload"
+
+
+def test_migrator_retries_transient_kms_throttling_and_blind_index_dual_write() -> None:
+    from cryptovincibility import BlindIndex, InMemoryStore, StoredRecord
+
+    bidx = BlindIndex("v1")
+    bidx.add_key("v2", promote=True)
+    dual = bidx.compute_dual("user@example.com")
+    assert set(dual.keys()) == {"v1", "v2"}
+
+    ring = KeyRing()
+    ring.generate_key("k1", "kw-aes256-gcm")
+    policy = CryptoPolicy(active_alg="aes-128-gcm", active_kid="k1")
+    engine = CryptoEngine(policy=policy, keyring=ring)
+    store = InMemoryStore()
+    store.save_record(StoredRecord("r1", engine.encrypt(b"ok")))
+
+    policy.promote("chacha20-poly1305", deprecate_previous=True)
+
+    calls = {"n": 0}
+    orig_rewrap = engine.rewrap
+
+    def _flaky_rewrap(env, aad=b"", force_reencrypt=False):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise TimeoutError("KMS throttled")
+        return orig_rewrap(env, aad=aad, force_reencrypt=force_reencrypt)
+
+    engine.rewrap = _flaky_rewrap  # type: ignore[method-assign]
+    report = BatchMigrator(engine=engine, store=store).migrate_all(
+        max_retries=3, retry_backoff_ms=1
+    )
+    assert calls["n"] == 3
+    assert report.upgraded == 1
