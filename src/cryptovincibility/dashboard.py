@@ -761,6 +761,11 @@ def create_dashboard_server(
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
         def do_POST(self) -> None:  # noqa: N802
+            try:
+                data = self._read_json()
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
             if not self._is_valid_host_and_origin():
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": "Invalid Host or Origin"})
                 return
@@ -769,7 +774,6 @@ def create_dashboard_server(
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": "Missing or invalid X-Session-Token"})
                 return
             try:
-                data = self._read_json()
                 if self.path == "/api/seed":
                     self._send_json(HTTPStatus.OK, controller.seed(int(data.get("count", 5))))
                 elif self.path == "/api/promote":
